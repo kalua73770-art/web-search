@@ -9,6 +9,7 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
+import okio.ByteString
 import org.json.JSONObject
 import java.io.File
 import java.io.FileInputStream
@@ -61,30 +62,34 @@ class GeminiLiveTranscriber(
         connectionStage.set("requesting_ephemeral_token")
         val token = requestEphemeralToken()
         connectionStage.set("opening_websocket")
+        // Match Google's SDK: constrained Live endpoint + access_token query value.
+        // The slash in auth_tokens/<id> is intentionally preserved.
         val url = ("https://generativelanguage.googleapis.com/" + WS_PATH)
             .toHttpUrl()
             .newBuilder()
+            .encodedQuery("access_token=$token")
             .build()
 
-        val request = Request.Builder()
-            .url(url)
-            .header("Authorization", GeminiLiveAuth.authorizationHeader(token))
-            .build()
+        val request = Request.Builder().url(url).build()
         socket = liveHttp.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
                 connectionStage.set("websocket_open")
                 val languageCodes = org.json.JSONArray().apply {
                     GeminiLanguagePolicy.codesFor(language).forEach { put(it) }
                 }
+                val transcriptionConfig = JSONObject()
+                if (languageCodes.length() > 0) {
+                    transcriptionConfig.put("languageCodes", languageCodes)
+                }
                 val setup = JSONObject().put(
                     "setup",
                     JSONObject()
                         .put("model", MODEL)
-                        .put("generationConfig", JSONObject().put("responseModalities", org.json.JSONArray().put("TEXT")))
                         .put(
-                            "inputAudioTranscription",
-                            JSONObject().put("languageCodes", languageCodes)
+                            "generationConfig",
+                            JSONObject().put("responseModalities", org.json.JSONArray().put("TEXT"))
                         )
+                        .put("inputAudioTranscription", transcriptionConfig)
                 )
                 if (!webSocket.send(setup.toString())) {
                     connectionStage.set("setup_send_failed")
@@ -96,58 +101,19 @@ class GeminiLiveTranscriber(
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
-                try {
-                    val root = JSONObject(text)
-                    if (root.has("setupComplete") || root.has("setup_complete")) {
-                        connectionStage.set("setup_complete")
-                        connected = true
-                        setupLatch.countDown()
-                        return
-                    }
-                    val serverContent = root.optJSONObject("serverContent")
-                        ?: root.optJSONObject("server_content")
-                    if (serverContent != null) {
-                        val interim = serverContent.optJSONObject("interimInputTranscription")
-                            ?: serverContent.optJSONObject("interim_input_transcription")
-                        val interimText = interim?.optString("text").orEmpty()
-                        if (interimText.isNotBlank()) {
-                            synchronized(transcriptLock) { interimTranscript = interimText }
-                            onPartialTranscript(interimText)
-                        }
+                handleServerMessage(text)
+            }
 
-                        val final = serverContent.optJSONObject("inputTranscription")
-                            ?: serverContent.optJSONObject("input_transcription")
-                        val finalText = final?.optString("text").orEmpty().trim()
-                        if (finalText.isNotBlank()) {
-                            synchronized(transcriptLock) {
-                                finalTranscript = mergeTranscript(finalTranscript, finalText)
-                                interimTranscript = ""
-                            }
-                            finalLatch.countDown()
-                        }
-                    }
-                    val serverError = root.optJSONObject("error")
-                    if (serverError != null) {
-                        connectionStage.set("server_error")
-                        failure.compareAndSet(
-                            null,
-                            serverError.optString("message", "Gemini Live returned an error.")
-                        )
-                        setupLatch.countDown()
-                        finalLatch.countDown()
-                    }
-                } catch (_: Exception) {
-                    connectionStage.set("invalid_server_message")
-                    failure.compareAndSet(null, "Could not read Gemini Live response.")
-                    setupLatch.countDown()
-                    finalLatch.countDown()
-                }
+            override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
+                // Gemini's WebSocket transport may deliver JSON as a binary frame.
+                handleServerMessage(bytes.utf8())
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                 connectionStage.set("websocket_failure")
                 val httpDetail = response?.let {
-                    " HTTP " + it.code + (if (it.message.isNotBlank()) " " + it.message else "")
+                    " HTTP " + it.code + (if (it.message.isNotBlank()) " " + it.message else "") +
+                        (try { it.peekBody(512).string().takeIf { body -> body.isNotBlank() }?.let { body -> " · " + body } ?: "" } catch (_: Exception) { "" })
                 }.orEmpty()
                 failure.compareAndSet(null, (t.message ?: "Gemini Live WebSocket failed.") + httpDetail)
                 setupLatch.countDown()
@@ -187,6 +153,55 @@ class GeminiLiveTranscriber(
         }
         failure.get()?.let { throw IOException(it) }
         if (!connected) throw IOException("Gemini Live did not complete session setup.")
+    }
+
+    private fun handleServerMessage(text: String) {
+        try {
+            val root = JSONObject(text)
+            if (root.has("setupComplete") || root.has("setup_complete")) {
+                connectionStage.set("setup_complete")
+                connected = true
+                setupLatch.countDown()
+                return
+            }
+            val serverContent = root.optJSONObject("serverContent")
+                ?: root.optJSONObject("server_content")
+            if (serverContent != null) {
+                val interim = serverContent.optJSONObject("interimInputTranscription")
+                    ?: serverContent.optJSONObject("interim_input_transcription")
+                val interimText = interim?.optString("text").orEmpty()
+                if (interimText.isNotBlank()) {
+                    synchronized(transcriptLock) { interimTranscript = interimText }
+                    onPartialTranscript(interimText)
+                }
+
+                val final = serverContent.optJSONObject("inputTranscription")
+                    ?: serverContent.optJSONObject("input_transcription")
+                val finalText = final?.optString("text").orEmpty().trim()
+                if (finalText.isNotBlank()) {
+                    synchronized(transcriptLock) {
+                        finalTranscript = mergeTranscript(finalTranscript, finalText)
+                        interimTranscript = ""
+                    }
+                    finalLatch.countDown()
+                }
+            }
+            val serverError = root.optJSONObject("error")
+            if (serverError != null) {
+                connectionStage.set("server_error")
+                failure.compareAndSet(
+                    null,
+                    serverError.optString("message", "Gemini Live returned an error.")
+                )
+                setupLatch.countDown()
+                finalLatch.countDown()
+            }
+        } catch (_: Exception) {
+            connectionStage.set("invalid_server_message")
+            failure.compareAndSet(null, "Could not read Gemini Live response.")
+            setupLatch.countDown()
+            finalLatch.countDown()
+        }
     }
 
     @Throws(IOException::class)
