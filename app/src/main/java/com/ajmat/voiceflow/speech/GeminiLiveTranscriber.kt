@@ -48,6 +48,7 @@ class GeminiLiveTranscriber(
     private val setupLatch = CountDownLatch(1)
     private val finalLatch = CountDownLatch(1)
     private val failure = AtomicReference<String?>(null)
+    private val connectionStage = AtomicReference("not_started")
     private val transcriptLock = Any()
     private var finalTranscript = ""
     private var interimTranscript = ""
@@ -57,7 +58,9 @@ class GeminiLiveTranscriber(
 
     @Throws(IOException::class)
     fun connect() {
+        connectionStage.set("requesting_ephemeral_token")
         val token = requestEphemeralToken()
+        connectionStage.set("opening_websocket")
         val url = ("https://generativelanguage.googleapis.com/" + WS_PATH)
             .toHttpUrl()
             .newBuilder()
@@ -69,6 +72,10 @@ class GeminiLiveTranscriber(
             .build()
         socket = liveHttp.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
+                connectionStage.set("websocket_open")
+                val languageCodes = org.json.JSONArray().apply {
+                    GeminiLanguagePolicy.codesFor(language).forEach { put(it) }
+                }
                 val setup = JSONObject().put(
                     "setup",
                     JSONObject()
@@ -76,13 +83,15 @@ class GeminiLiveTranscriber(
                         .put("generationConfig", JSONObject().put("responseModalities", org.json.JSONArray().put("TEXT")))
                         .put(
                             "inputAudioTranscription",
-                            JSONObject()
-                                
+                            JSONObject().put("languageCodes", languageCodes)
                         )
                 )
                 if (!webSocket.send(setup.toString())) {
+                    connectionStage.set("setup_send_failed")
                     failure.compareAndSet(null, "Could not send Gemini Live setup.")
                     setupLatch.countDown()
+                } else {
+                    connectionStage.set("waiting_for_setup_complete")
                 }
             }
 
@@ -90,6 +99,7 @@ class GeminiLiveTranscriber(
                 try {
                     val root = JSONObject(text)
                     if (root.has("setupComplete") || root.has("setup_complete")) {
+                        connectionStage.set("setup_complete")
                         connected = true
                         setupLatch.countDown()
                         return
@@ -118,6 +128,7 @@ class GeminiLiveTranscriber(
                     }
                     val serverError = root.optJSONObject("error")
                     if (serverError != null) {
+                        connectionStage.set("server_error")
                         failure.compareAndSet(
                             null,
                             serverError.optString("message", "Gemini Live returned an error.")
@@ -126,6 +137,7 @@ class GeminiLiveTranscriber(
                         finalLatch.countDown()
                     }
                 } catch (_: Exception) {
+                    connectionStage.set("invalid_server_message")
                     failure.compareAndSet(null, "Could not read Gemini Live response.")
                     setupLatch.countDown()
                     finalLatch.countDown()
@@ -133,6 +145,7 @@ class GeminiLiveTranscriber(
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                connectionStage.set("websocket_failure")
                 val httpDetail = response?.let {
                     " HTTP " + it.code + (if (it.message.isNotBlank()) " " + it.message else "")
                 }.orEmpty()
@@ -142,10 +155,20 @@ class GeminiLiveTranscriber(
                 connected = false
             }
 
+            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                if (!connected) {
+                    connectionStage.set("websocket_closing_before_setup")
+                    failure.compareAndSet(null, GeminiLiveConnectionErrors.closedBeforeSetup(code, reason))
+                    setupLatch.countDown()
+                }
+                webSocket.close(code, reason)
+            }
+
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
                 val wasConnected = connected
                 connected = false
                 if (!wasConnected) {
+                    connectionStage.set("websocket_closed_before_setup")
                     failure.compareAndSet(null, GeminiLiveConnectionErrors.closedBeforeSetup(code, reason))
                     // A close before setupComplete is a completed failure, not a setup timeout.
                     setupLatch.countDown()
@@ -158,8 +181,9 @@ class GeminiLiveTranscriber(
         })
 
         if (!setupLatch.await(20, TimeUnit.SECONDS)) {
+            val lastStage = connectionStage.get()
             cancel()
-            throw IOException("Gemini Live connection timed out while preparing the session.")
+            throw IOException(GeminiLiveConnectionErrors.setupTimeout(lastStage))
         }
         failure.get()?.let { throw IOException(it) }
         if (!connected) throw IOException("Gemini Live did not complete session setup.")

@@ -1,10 +1,10 @@
-# Ajmat VoiceFlow 1.4.0
+# Ajmat VoiceFlow 1.4.2
 
 Ajmat VoiceFlow is an Android voice-typing companion. It keeps the user's existing keyboard (including Samsung Keyboard) and shows a compact floating mic control.
 
 ## Cloud transcription
 
-Version 1.4.0 uses Google Gemini 3.5 Transcribe Live:
+Version 1.4.2 uses Google Gemini 3.5 Transcribe Live:
 
 - Model: `models/gemini-3.5-transcribe-live`
 - Connection: direct Android-to-Gemini WebSocket
@@ -20,8 +20,8 @@ Audio is streamed to Google while the microphone is active. VoiceFlow does not s
 The Android app never contains the long-lived Google API key.
 
 1. The app requests a one-use ephemeral token from the Vercel route `POST /api/live-token`.
-2. Vercel reads `GEMINI_API_KEY` from its Environment Variables and provisions a token restricted to Gemini 3.5 Transcribe Live, TEXT output and VERBATIM transcription.
-3. Android uses that short-lived token to connect directly to Gemini over WebSocket.
+2. Vercel reads `GEMINI_API_KEY` from its Environment Variables and provisions a one-use token with `liveConnectConstraints` for Gemini 3.5 Transcribe Live, TEXT output, and the selected language code (or auto-detection).
+3. Android sends the matching Live setup configuration and uses that short-lived token to connect directly to Gemini over WebSocket.
 4. The token is configured for one Live API session and expires.
 
 Required Vercel environment variable:
@@ -66,4 +66,4 @@ Each ephemeral token is limited to one Live API session. Google Live session and
 
 ## Diagnostics
 
-Local logs include connection status, timings, PCM byte counts and errors. Dictated words and audio are not logged. Use **Copy diagnostic logs** when reporting a problem.
+Local logs include connection status, timings, PCM byte counts and errors. When setup times out, the error now reports the last known stage (token request, WebSocket opening, WebSocket opened, or waiting for `setupComplete`). Dictated words and audio are not logged. Use **Copy diagnostic logs** when reporting a problem.
