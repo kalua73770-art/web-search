@@ -48,16 +48,17 @@ The dictated transcript is also copied to the clipboard even when direct inserti
 
 The Android app never contains the long-lived Google API key.
 
-1. The app requests a one-use ephemeral token from the Vercel route POST /api/live-token.
-2. Vercel reads GEMINI_API_KEY from its Environment Variables and provisions a one-use, short-lived ephemeral token without pre-binding session setup fields.
-3. Android connects to BidiGenerateContentConstrained using the access_token query parameter, then sends the Live setup frame. Auto-detect omits languageCodes; Hindi and Hinglish pass hi-IN; English passes en-US.
+1. Android sends health checks and one-use token requests through a small Cloudflare Worker gateway; the gateway forwards only GET /api/health and POST /api/live-token to Vercel. Android falls back to Vercel directly if the gateway is unreachable.
+2. The Cloudflare Worker does not store the Gemini API key. Vercel reads GEMINI_API_KEY from its Environment Variables and provisions a one-use, short-lived ephemeral token without pre-binding session setup fields.
+3. Android connects directly to Gemini's BidiGenerateContentConstrained WebSocket using the access_token query parameter, then sends the Live setup frame. Auto-detect and Hinglish omit languageCodes; Hindi passes hi-IN; English passes en-US.
 4. The token is configured for one Live API session and expires.
 
 Required Vercel environment variable: GEMINI_API_KEY
 
-Vercel endpoints:
+Backend endpoints (forwarded through the Cloudflare Worker gateway):
 - GET /api/health — returns service health and whether the secret is configured (never returns the key).
 - POST /api/live-token — mints a one-use ephemeral token that expires after 15 minutes; each session must start within 60 seconds.
+- The gateway is restricted to these two paths and forwards the caller IP for the Vercel token broker's rate limiter.
 
 The token broker uses a best-effort per-instance IP rate limit. It is suitable for the intended small personal test group, but it is not a substitute for durable user authentication or distributed rate limiting if the app is opened to the public.
 
