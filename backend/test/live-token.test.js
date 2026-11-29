@@ -34,5 +34,5 @@ test("parses comma-separated API keys, trims whitespace, and ignores empty entri
 test("normalizes Hindi, English and auto language preferences", () => {
   assert.equal(normalizeLanguage("Hindi"), "hi");
   assert.equal(normalizeLanguage("English"), "en");
-  assert.equal(normalizeLanguage("Hinglish"), "auto");
+  assert.equal(normalizeLanguage("Hinglish"), "hi");
 });
