@@ -226,7 +226,7 @@ class GeminiLiveTranscriber(
                     serverError.optString("message", "Gemini Live returned an error.")
                 )
                 setupLatch.countDown()
-                finalLatch.countDown()
+                synchronized(transcriptLock) { transcriptLock.notifyAll() }
             }
         } catch (_: Exception) {
             connectionStage.set("invalid_server_message")
