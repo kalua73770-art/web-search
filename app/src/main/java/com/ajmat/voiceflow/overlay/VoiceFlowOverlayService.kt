@@ -146,8 +146,8 @@ class VoiceFlowOverlayService : Service() {
         }
 
         val layout = WindowManager.LayoutParams(
-            dp(50),
-            dp(50),
+            dp(46),
+            dp(46),
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
             } else {
@@ -204,7 +204,7 @@ class VoiceFlowOverlayService : Service() {
             overlayButton = mic
             windowLayout = layout
             renderState("READY")
-            VoiceFlowLog.info(this, "Single 50dp draggable VoiceFlow mic attached.")
+            VoiceFlowLog.info(this, "Single 46dp draggable VoiceFlow mic attached.")
         } catch (error: Exception) {
             overlayButton = null
             windowLayout = null
