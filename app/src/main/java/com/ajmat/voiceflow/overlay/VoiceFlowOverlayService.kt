@@ -390,9 +390,13 @@ class VoiceFlowOverlayService : Service() {
                     val helper = VoiceFlowAccessibilityService.instance
                     val insertedDirectly = helper?.insertTextIntoFocusedField(finalText) == true
                     if (insertedDirectly) {
+                        // Keep the fast direct-insertion path, but also preserve the
+                        // dictated text on the clipboard for reuse or manual pasting.
+                        (getSystemService(CLIPBOARD_SERVICE) as ClipboardManager)
+                            .setPrimaryClip(ClipData.newPlainText("Ajmat VoiceFlow", finalText))
                         renderState("DONE")
-                        VoiceFlowLog.info(this, "Transcript inserted without using the clipboard.")
-                        Toast.makeText(this, "Text inserted.", Toast.LENGTH_SHORT).show()
+                        VoiceFlowLog.info(this, "Transcript inserted directly and copied to clipboard.")
+                        Toast.makeText(this, "Text inserted and copied.", Toast.LENGTH_SHORT).show()
                     } else {
                         val pasted = fallbackClipboardPaste(finalText, helper)
                         if (pasted) {

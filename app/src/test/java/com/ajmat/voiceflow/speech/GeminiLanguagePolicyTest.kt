@@ -23,7 +23,7 @@ class GeminiLanguagePolicyTest {
     }
 
     @Test
-    fun hinglishUsesHindiRecognitionForRomanizedOutput() {
-        assertEquals(listOf("hi-IN"), GeminiLanguagePolicy.codesFor("hinglish"))
+    fun hinglishUsesAutoDetectionForHindiEnglishCodeSwitching() {
+        assertEquals(emptyList<String>(), GeminiLanguagePolicy.codesFor("hinglish"))
     }
 }

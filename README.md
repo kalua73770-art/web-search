@@ -1,4 +1,4 @@
-# Ajmat VoiceFlow 1.5.0
+# Ajmat VoiceFlow 1.5.1
 
 Ajmat VoiceFlow is an Android voice-typing companion. It keeps the user's existing keyboard (including Samsung Keyboard) and shows one small floating microphone button.
 
@@ -34,15 +34,15 @@ Choose one option in the app:
 - **Auto detect** — lets Gemini detect the spoken language and keeps the model's original script.
 - **Hindi** — sends a Hindi language hint and keeps Devanagari output.
 - **English** — sends an English language hint.
-- **Hinglish** — sends a Hindi language hint and transliterates Devanagari text into Latin letters using Android ICU on Android 10 or later. Transliteration is best-effort and may not match colloquial spellings exactly.
+- **Hinglish** — leaves language detection open so Hindi-English code-switching is not forced into Hindi-only recognition, then transliterates any Devanagari output into Latin letters using Android ICU. Roman spellings remain best-effort and may not match every colloquial spelling.
 
 Changing the language while VoiceFlow is ON reconnects the idle Live session so the next dictation uses the new setting.
 
 ## Direct text insertion
 
-The optional Accessibility helper detects the keyboard and focused editable field. It first tries Android's ACTION_SET_TEXT to insert at the current cursor/selection without putting the transcript on the clipboard. To preserve existing text around the cursor, it reads only the currently focused editable field momentarily in memory; it does not log, save, or upload that field content.
+The optional Accessibility helper shows the floating mic when Android reports the software keyboard window; it does not require every app to expose a standard editable node. This is important for custom chat composers and note editors. When insertion is supported, VoiceFlow uses Android's ACTION_SET_TEXT at the current cursor/selection. Placeholder hints such as "Message…" and "Search" are excluded from the existing text, so they are not inserted before the transcript.
 
-Some apps use custom editors that do not support direct insertion. In those cases VoiceFlow falls back to the clipboard and Android paste action. The clipboard may briefly show the system's paste preview in those apps.
+The dictated transcript is also copied to the clipboard even when direct insertion succeeds. For custom editors that reject direct insertion, VoiceFlow uses the clipboard and Android paste action. The system may briefly show its paste preview.
 
 ## Secure API key handling
 
@@ -73,7 +73,7 @@ For automatic keyboard visibility detection and insertion:
 - Enable Ajmat VoiceFlow in Android Accessibility settings.
 - On Android 13+ install flows that restrict accessibility services, open App info and allow restricted settings if Android asks.
 
-The floating button is hidden when no keyboard is visible and appears when an editable field and software keyboard are detected. Some custom app editors may not expose standard accessibility information, so automatic detection/insertion is best-effort.
+The floating button appears when the software keyboard window is detected, even if the active app does not expose a standard editable node. Automatic insertion into custom or protected editors remains app-dependent; the transcript is still available on the clipboard.
 
 ## Privacy and limits
 

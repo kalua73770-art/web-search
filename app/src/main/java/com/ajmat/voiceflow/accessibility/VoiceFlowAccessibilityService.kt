@@ -2,6 +2,8 @@ package com.ajmat.voiceflow.accessibility
 
 import android.accessibilityservice.AccessibilityService
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
@@ -17,6 +19,10 @@ import com.ajmat.voiceflow.overlay.VoiceFlowOverlayService
  * Existing field content is never logged, saved, or sent to a server.
  */
 class VoiceFlowAccessibilityService : AccessibilityService() {
+    private val keyboardHandler = Handler(Looper.getMainLooper())
+    private val immediateKeyboardRefresh = Runnable { updateKeyboardState() }
+    private val delayedKeyboardRefresh = Runnable { updateKeyboardState() }
+
     companion object {
         @Volatile var instance: VoiceFlowAccessibilityService? = null
             private set
@@ -26,27 +32,33 @@ class VoiceFlowAccessibilityService : AccessibilityService() {
         super.onServiceConnected()
         instance = this
         VoiceFlowLog.info(this, "Keyboard-aware text insertion helper connected.")
-        updateKeyboardState()
+        scheduleKeyboardStateRefresh()
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        // Event text and window titles are intentionally ignored.
-        updateKeyboardState()
+        // Event text and window titles are intentionally ignored. Some editors (for
+        // example chat composers and note canvases) do not expose a standard editable
+        // node, so keyboard visibility must not depend on finding one.
+        scheduleKeyboardStateRefresh()
     }
 
-    fun refreshKeyboardState() = updateKeyboardState()
+    fun refreshKeyboardState() = scheduleKeyboardStateRefresh()
+
+    private fun scheduleKeyboardStateRefresh() {
+        keyboardHandler.removeCallbacks(immediateKeyboardRefresh)
+        keyboardHandler.removeCallbacks(delayedKeyboardRefresh)
+        keyboardHandler.post(immediateKeyboardRefresh)
+        // IME windows can appear a moment after the application focus event. Retry
+        // after the transition so Samsung Keyboard is detected across app editors.
+        keyboardHandler.postDelayed(delayedKeyboardRefresh, 250L)
+    }
 
     private fun updateKeyboardState() {
         try {
             val visibleKeyboard = windows.any {
                 it.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD
             }
-            val focusedEditor = findFocusedEditableNode()?.let { node ->
-                val editable = node.isEditable && !node.isPassword
-                node.recycle()
-                editable
-            } ?: false
-            VoiceFlowOverlayService.onKeyboardVisibilityChanged(visibleKeyboard && focusedEditor)
+            VoiceFlowOverlayService.onKeyboardVisibilityChanged(visibleKeyboard)
         } catch (error: Exception) {
             VoiceFlowLog.warn(
                 this,
@@ -79,7 +91,11 @@ class VoiceFlowAccessibilityService : AccessibilityService() {
         if (insertedText.isEmpty()) return false
         val target = findFocusedEditableNode() ?: return false
         try {
-            val existing = target.text?.toString().orEmpty()
+            val existing = EditableTextPolicy.contentForInsertion(
+                text = target.text,
+                hintText = target.hintText,
+                isShowingHint = target.isShowingHintText
+            )
             val selectionStart = target.textSelectionStart
             val selectionEnd = target.textSelectionEnd
             val start = if (selectionStart in 0..existing.length) selectionStart else existing.length
@@ -143,6 +159,8 @@ class VoiceFlowAccessibilityService : AccessibilityService() {
     }
 
     override fun onDestroy() {
+        keyboardHandler.removeCallbacks(immediateKeyboardRefresh)
+        keyboardHandler.removeCallbacks(delayedKeyboardRefresh)
         if (instance === this) instance = null
         super.onDestroy()
     }

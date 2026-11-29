@@ -108,7 +108,7 @@ class MainActivity : Activity() {
         }
         content.addView(languagePicker)
         content.addView(label(
-            "Hinglish mode recognizes Hindi speech and converts Devanagari output to Roman letters on supported Android versions.",
+            "Hinglish mode lets Gemini auto-detect mixed Hindi-English speech, then converts Devanagari parts to Roman letters. Roman spelling is best-effort.",
             12f,
             false
         ))
