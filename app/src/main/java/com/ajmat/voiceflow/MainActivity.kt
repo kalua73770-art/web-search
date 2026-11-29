@@ -23,6 +23,7 @@ import android.widget.Toast
 import com.ajmat.voiceflow.logging.VoiceFlowLog
 import com.ajmat.voiceflow.overlay.VoiceFlowOverlayService
 import com.ajmat.voiceflow.speech.GeminiLiveTranscriber
+import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
 
@@ -34,6 +35,7 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         VoiceFlowLog.installCrashHandler(applicationContext)
+        migrateOfflineModelCache()
         VoiceFlowLog.info(this, "Ajmat VoiceFlow 1.4.0 cloud-only settings opened.")
         buildScreen()
         requestPermissionsIfNeeded()
@@ -177,6 +179,18 @@ class MainActivity : Activity() {
             false
         ))
         setContentView(scroll)
+    }
+
+    private fun migrateOfflineModelCache() {
+        if (preferences.getBoolean("cloud_only_migration_140", false)) return
+        val modelsDirectory = File(filesDir, "models")
+        val removed = !modelsDirectory.exists() || modelsDirectory.deleteRecursively()
+        if (removed) {
+            preferences.edit().putBoolean("cloud_only_migration_140", true).apply()
+            VoiceFlowLog.info(this, "Cloud-only upgrade removed old local Whisper model cache.")
+        } else {
+            VoiceFlowLog.warn(this, "Old offline model cache could not be fully removed; it is not used by VoiceFlow.")
+        }
     }
 
     private fun startOverlay() {
