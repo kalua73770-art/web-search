@@ -18,7 +18,7 @@ function shouldTryNextKey(status, data) {
 
 function normalizeLanguage(value) {
   const language = String(value || "auto").trim().toLowerCase();
-  if (["hi", "hindi", "hi-in"].includes(language)) return "hi";
+  if (["hi", "hindi", "hi-in", "hinglish"].includes(language)) return "hi";
   if (["en", "english", "en-us"].includes(language)) return "en";
   return "auto";
 }
