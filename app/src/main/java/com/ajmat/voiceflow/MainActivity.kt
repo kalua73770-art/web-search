@@ -23,7 +23,7 @@ import android.widget.TextView
 import android.widget.Toast
 import com.ajmat.voiceflow.logging.VoiceFlowLog
 import com.ajmat.voiceflow.overlay.VoiceFlowOverlayService
-import com.ajmat.voiceflow.speech.GeminiLiveTranscriber
+import com.ajmat.voiceflow.speech.VoiceFlowEndpoints
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
@@ -290,30 +290,38 @@ class MainActivity : Activity() {
     }
 
     private fun checkCloudStatus() {
-        cloudStatus.text = "Checking Vercel token server…"
+        cloudStatus.text = "Checking VoiceFlow gateway…"
         Thread {
-            var connection: HttpURLConnection? = null
-            try {
-                connection = (URL(GeminiLiveTranscriber.HEALTH_ENDPOINT).openConnection() as HttpURLConnection).apply {
-                    requestMethod = "GET"
-                    connectTimeout = 8_000
-                    readTimeout = 8_000
-                }
-                val response = connection.inputStream.bufferedReader().use { it.readText() }
-                val configured = org.json.JSONObject(response).optBoolean("configured")
-                runOnUiThread {
-                    cloudStatus.text = if (configured) {
-                        "Cloud server ready · Gemini API key detected."
-                    } else {
-                        "Vercel server is online · Gemini API key still needs to be added."
+            var lastError: Exception? = null
+            for (endpoint in VoiceFlowEndpoints.healthEndpoints) {
+                var connection: HttpURLConnection? = null
+                try {
+                    connection = (URL(endpoint).openConnection() as HttpURLConnection).apply {
+                        requestMethod = "GET"
+                        connectTimeout = 6_000
+                        readTimeout = 6_000
                     }
+                    val status = connection.responseCode
+                    if (status !in 200..299) throw java.io.IOException("HTTP $status")
+                    val response = connection.inputStream.bufferedReader().use { it.readText() }
+                    val configured = org.json.JSONObject(response).optBoolean("configured")
+                    val route = if (endpoint.contains("workers.dev")) "Cloudflare gateway" else "Vercel backup"
+                    runOnUiThread {
+                        cloudStatus.text = when {
+                            configured -> "Cloud ready · $route connected · Gemini API key detected."
+                            else -> "Server online · Gemini API key still needs to be added."
+                        }
+                    }
+                    return@Thread
+                } catch (error: Exception) {
+                    lastError = error
+                } finally {
+                    connection?.disconnect()
                 }
-            } catch (error: Exception) {
-                runOnUiThread {
-                    cloudStatus.text = "Cloud check failed: " + (error.message ?: "network error")
-                }
-            } finally {
-                connection?.disconnect()
+            }
+            runOnUiThread {
+                cloudStatus.text = "Connection failed on gateway and backup: " +
+                    (lastError?.message ?: "network unavailable")
             }
         }.start()
     }
