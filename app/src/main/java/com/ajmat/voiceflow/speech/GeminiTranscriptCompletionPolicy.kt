@@ -2,16 +2,14 @@ package com.ajmat.voiceflow.speech
 
 /**
  * Determines when a streamed input transcript is safe to insert.
- *
- * Gemini may deliver transcription fragments independently of turn-complete
- * messages, so we require a short quiet window after the strongest completion
- * signal available. If a model omits both markers, the longer quiet window is
- * used as a conservative fallback.
+ * A transcript received while the microphone is still streaming is not, by
+ * itself, proof that Gemini has flushed the final audio tail.
  */
 object GeminiTranscriptCompletionPolicy {
     const val EXPLICIT_FINISHED_QUIET_MS = 450L
     const val TURN_COMPLETE_QUIET_MS = 750L
-    const val FALLBACK_QUIET_MS = 2_000L
+    const val FALLBACK_QUIET_MS = 2_500L
+    const val MIN_POST_AUDIO_END_MS = 1_200L
 
     fun requiredQuietMs(finalFinished: Boolean, turnComplete: Boolean): Long =
         when {
@@ -24,9 +22,11 @@ object GeminiTranscriptCompletionPolicy {
         finalText: String,
         finalFinished: Boolean,
         turnComplete: Boolean,
-        quietForMs: Long
+        quietForMs: Long,
+        timeSinceAudioEndMs: Long
     ): Boolean {
         if (finalText.isBlank()) return false
+        if (timeSinceAudioEndMs < MIN_POST_AUDIO_END_MS) return false
         return quietForMs >= requiredQuietMs(finalFinished, turnComplete)
     }
 
