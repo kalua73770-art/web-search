@@ -54,6 +54,7 @@ class GeminiLiveTranscriber(
     private var finalTranscriptFinished = false
     private var turnCompleteReceived = false
     private var lastFinalTranscriptAtMs = 0L
+    private var lastAudioEndAtMs = 0L
     @Volatile private var socket: WebSocket? = null
     @Volatile private var connected = false
     @Volatile private var closed = false
@@ -259,6 +260,15 @@ class GeminiLiveTranscriber(
     fun finish(keepSessionOpen: Boolean = false): String {
         val activeSocket = socket ?: throw IOException("Gemini Live session is not connected.")
         failure.get()?.let { throw IOException(it) }
+        // Discard completion signals that may have arrived while audio was still
+        // streaming. They cannot prove that Gemini has flushed the final audio tail.
+        val audioEndAtMs = SystemClock.elapsedRealtime()
+        synchronized(transcriptLock) {
+            finalTranscriptFinished = false
+            turnCompleteReceived = false
+            lastAudioEndAtMs = audioEndAtMs
+            lastFinalTranscriptAtMs = audioEndAtMs
+        }
         val endMessage = JSONObject().put(
             "realtimeInput",
             JSONObject().put("audioStreamEnd", true)
@@ -297,7 +307,8 @@ class GeminiLiveTranscriber(
                         finalText = finalText,
                         finalFinished = finalTranscriptFinished,
                         turnComplete = turnCompleteReceived,
-                        quietForMs = quietFor
+                        quietForMs = quietFor,
+                        timeSinceAudioEndMs = now - (lastAudioEndAtMs)
                     )
                 ) {
                     return finalText
@@ -320,7 +331,10 @@ class GeminiLiveTranscriber(
                 )
                 val quietRemaining = if (lastFinalTranscriptAtMs == 0L) 1_000L
                     else (requiredQuiet - quietFor).coerceAtLeast(1L)
-                transcriptLock.wait(minOf(remaining, quietRemaining))
+                val postEndRemaining =
+                    (GeminiTranscriptCompletionPolicy.MIN_POST_AUDIO_END_MS -
+                        (now - lastAudioEndAtMs)).coerceAtLeast(1L)
+                transcriptLock.wait(minOf(remaining, quietRemaining, postEndRemaining))
             }
         }
     }
