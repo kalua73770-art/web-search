@@ -7,6 +7,10 @@ android {
     namespace = "com.ajmat.voiceflow"
     compileSdk = 35
 
+    buildFeatures {
+        buildConfig = true
+    }
+
     defaultConfig {
         applicationId = "com.ajmat.voiceflow"
         minSdk = 26
