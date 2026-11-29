@@ -61,10 +61,12 @@ class GeminiLiveTranscriber(
         val url = ("https://generativelanguage.googleapis.com/" + WS_PATH)
             .toHttpUrl()
             .newBuilder()
-            .addQueryParameter("access_token", token)
             .build()
 
-        val request = Request.Builder().url(url).build()
+        val request = Request.Builder()
+            .url(url)
+            .header("Authorization", GeminiLiveAuth.authorizationHeader(token))
+            .build()
         socket = liveHttp.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
                 val setup = JSONObject().put(
@@ -131,14 +133,23 @@ class GeminiLiveTranscriber(
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                failure.compareAndSet(null, t.message ?: "Gemini Live WebSocket failed.")
+                val httpDetail = response?.let {
+                    " HTTP " + it.code + (if (it.message.isNotBlank()) " " + it.message else "")
+                }.orEmpty()
+                failure.compareAndSet(null, (t.message ?: "Gemini Live WebSocket failed.") + httpDetail)
                 setupLatch.countDown()
                 finalLatch.countDown()
                 connected = false
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                val wasConnected = connected
                 connected = false
+                if (!wasConnected) {
+                    failure.compareAndSet(null, GeminiLiveConnectionErrors.closedBeforeSetup(code, reason))
+                    // A close before setupComplete is a completed failure, not a setup timeout.
+                    setupLatch.countDown()
+                }
                 if (!closed && code != 1000) {
                     failure.compareAndSet(null, "Gemini Live closed (code " + code + "). " + reason)
                     finalLatch.countDown()
