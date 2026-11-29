@@ -61,7 +61,7 @@ class VoiceFlowAccessibilityService : AccessibilityService() {
             val root = window.root ?: continue
             val candidate = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
             root.recycle()
-            if (candidate?.isEditable == true && candidate.isPassword.not()) {
+            if (candidate != null && candidate.isEditable && !candidate.isPassword) {
                 return candidate
             }
             candidate?.recycle()
