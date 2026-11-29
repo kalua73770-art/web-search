@@ -1,4 +1,4 @@
-# Ajmat VoiceFlow 1.5.2
+# Ajmat VoiceFlow 1.5.3
 
 Ajmat VoiceFlow is an Android voice-typing companion. It keeps the user's existing keyboard (including Samsung Keyboard) and shows one small floating microphone button.
 
