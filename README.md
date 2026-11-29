@@ -1,10 +1,10 @@
-# Ajmat VoiceFlow 1.4.3
+# Ajmat VoiceFlow 1.4.4
 
 Ajmat VoiceFlow is an Android voice-typing companion. It keeps the user's existing keyboard (including Samsung Keyboard) and shows a compact floating mic control.
 
 ## Cloud transcription
 
-Version 1.4.3 uses Google Gemini 3.5 Transcribe Live:
+Version 1.4.4 uses Google Gemini 3.5 Transcribe Live:
 
 - Model: `models/gemini-3.5-transcribe-live`
 - Connection: direct Android-to-Gemini WebSocket
@@ -20,8 +20,8 @@ Audio is streamed to Google while the microphone is active. VoiceFlow does not s
 The Android app never contains the long-lived Google API key.
 
 1. The app requests a one-use ephemeral token from the Vercel route `POST /api/live-token`.
-2. Vercel reads `GEMINI_API_KEY` from its Environment Variables and provisions a one-use token with `bidiGenerateContentSetup` wire configuration for Gemini 3.5 Transcribe Live, TEXT output, and the selected language code (or auto-detection).
-3. Android sends the matching Live setup configuration and uses that short-lived token to connect directly to Gemini over WebSocket.
+2. Vercel reads `GEMINI_API_KEY` from its Environment Variables and provisions a one-use, short-lived ephemeral token without pre-binding session setup fields.
+3. Android connects to `BidiGenerateContentConstrained` using the `access_token` query parameter, then sends the Live setup frame. Auto-detect omits `languageCodes`; Hindi and English pass `hi-IN` or `en-US`.
 4. The token is configured for one Live API session and expires.
 
 Required Vercel environment variable:
@@ -32,7 +32,7 @@ GEMINI_API_KEY
 
 Vercel endpoints:
 - `GET /api/health` — returns service health and whether the secret is configured (never returns the key).
-- `POST /api/live-token` — mints a restricted ephemeral token.
+- `POST /api/live-token` — mints a one-use ephemeral token that expires after 15 minutes; each session must start within 60 seconds.
 
 The token broker uses a best-effort per-instance IP rate limit. It is suitable for the intended small personal test group, but it is not a substitute for durable user authentication or distributed rate limiting if the app is opened to the public.
 
