@@ -21,4 +21,9 @@ class GeminiLanguagePolicyTest {
         assertEquals(listOf("en-US"), GeminiLanguagePolicy.codesFor("en"))
         assertEquals(listOf("en-US"), GeminiLanguagePolicy.codesFor("ENGLISH"))
     }
+
+    @Test
+    fun hinglishUsesHindiRecognitionForRomanizedOutput() {
+        assertEquals(listOf("hi-IN"), GeminiLanguagePolicy.codesFor("hinglish"))
+    }
 }
