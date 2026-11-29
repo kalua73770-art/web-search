@@ -23,26 +23,13 @@ function normalizeLanguage(value) {
   return "auto";
 }
 
-function buildGoogleTokenPayload(language, now = Date.now()) {
-  const normalizedLanguage = normalizeLanguage(language);
-  const languageCodes = normalizedLanguage === "hi"
-    ? ["hi-IN"]
-    : normalizedLanguage === "en"
-      ? ["en-US"]
-      : [];
-
-  // v1alpha REST accepts the wire-level bidiGenerateContentSetup field.
-  // The SDK's liveConnectConstraints property is converted to this shape
-  // before it is sent; posting the SDK property directly is rejected.
+function buildGoogleTokenPayload(_language, now = Date.now()) {
+  // Keep the token unconstrained and send the Live setup from the Android client.
+  // This follows the official SDK connection flow and avoids a setup/token lock mismatch.
   return {
     uses: 1,
     newSessionExpireTime: new Date(now + 60_000).toISOString(),
     expireTime: new Date(now + 15 * 60_000).toISOString(),
-    bidiGenerateContentSetup: {
-      model: MODEL,
-      generationConfig: { responseModalities: ["TEXT"] },
-      inputAudioTranscription: { languageCodes },
-    },
   };
 }
 
