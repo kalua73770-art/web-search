@@ -24,27 +24,11 @@ function normalizeLanguage(value) {
 }
 
 function buildGoogleTokenPayload(language, now = Date.now()) {
-  const normalized = normalizeLanguage(language);
-  const languageCodes = normalized === "hi"
-    ? ["hi-IN"]
-    : normalized === "en"
-      ? ["en-US"]
-      : [];
-
+  normalizeLanguage(language); // Language selection is applied in the Live setup sent by the client.
   return {
     uses: 1,
     newSessionExpireTime: new Date(now + 60_000).toISOString(),
     expireTime: new Date(now + 15 * 60_000).toISOString(),
-    liveConnectConstraints: {
-      model: MODEL,
-      config: {
-        generationConfig: { responseModalities: ["TEXT"] },
-        inputAudioTranscription: {
-          mode: "VERBATIM",
-          languageCodes,
-        },
-      },
-    },
   };
 }
 
