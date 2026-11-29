@@ -310,7 +310,7 @@ class GeminiLiveTranscriber(
 
     private fun normalizeLanguage(value: String): String =
         when (value.trim().lowercase()) {
-            "hi", "hindi" -> "hi"
+            "hi", "hindi", "hinglish" -> "hi"
             "en", "english" -> "en"
             else -> "auto"
         }
