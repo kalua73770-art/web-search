@@ -47,7 +47,7 @@ class GeminiLiveTranscriber(
     }
 
     private val setupLatch = CountDownLatch(1)
-    private val finalLatch = CountDownLatch(1)
+    @Volatile private var finalLatch = CountDownLatch(1)
     private val failure = AtomicReference<String?>(null)
     private val connectionStage = AtomicReference("not_started")
     private val transcriptLock = Any()
@@ -56,6 +56,25 @@ class GeminiLiveTranscriber(
     @Volatile private var socket: WebSocket? = null
     @Volatile private var connected = false
     @Volatile private var closed = false
+
+    val isConnected: Boolean
+        get() = connected && !closed && socket != null
+
+    /**
+     * Starts a fresh dictation turn on the existing Live socket.
+     * Gemini's audioStreamEnd flushes the previous turn; the socket remains reusable.
+     */
+    @Synchronized
+    fun beginNewTurn() {
+        if (!isConnected) throw IOException("Gemini Live connection is not ready; reconnect and try again.")
+        failure.get()?.let { throw IOException(it) }
+        synchronized(transcriptLock) {
+            finalTranscript = ""
+            interimTranscript = ""
+            finalLatch = CountDownLatch(1)
+        }
+        connectionStage.set("ready_for_new_turn")
+    }
 
     @Throws(IOException::class)
     fun connect() {
@@ -223,7 +242,7 @@ class GeminiLiveTranscriber(
     }
 
     @Throws(IOException::class)
-    fun finish(): String {
+    fun finish(keepSessionOpen: Boolean = false): String {
         val activeSocket = socket ?: throw IOException("Gemini Live session is not connected.")
         failure.get()?.let { throw IOException(it) }
         val endMessage = JSONObject().put(
@@ -234,12 +253,17 @@ class GeminiLiveTranscriber(
             throw IOException("Could not finish the Gemini audio stream.")
         }
 
-        finalLatch.await(6, TimeUnit.SECONDS)
+        val turnLatch = finalLatch
+        turnLatch.await(6, TimeUnit.SECONDS)
         failure.get()?.let { throw IOException(it) }
         val result = synchronized(transcriptLock) {
             if (finalTranscript.isNotBlank()) finalTranscript.trim() else interimTranscript.trim()
         }
-        close()
+        if (keepSessionOpen) {
+            connectionStage.set("ready_for_next_turn")
+        } else {
+            close()
+        }
         if (result.isBlank()) {
             throw IOException("Gemini did not return any speech text. Check the microphone and try again.")
         }
