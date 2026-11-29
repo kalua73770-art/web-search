@@ -71,14 +71,59 @@ class VoiceFlowAccessibilityService : AccessibilityService() {
         for (window in windows) {
             if (window.type != AccessibilityWindowInfo.TYPE_APPLICATION) continue
             val root = window.root ?: continue
-            val candidate = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
-            root.recycle()
-            if (candidate != null && candidate.isEditable && !candidate.isPassword) {
-                return candidate
+
+            val inputFocused = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+            if (inputFocused != null && inputFocused.isEditable && !inputFocused.isPassword) {
+                root.recycle()
+                return inputFocused
             }
-            candidate?.recycle()
+            inputFocused?.recycle()
+
+            // Some custom/Compose editors do not appear in findFocus(FOCUS_INPUT).
+            // Walk the visible accessibility tree and use a unique editable node
+            // only when it is unambiguous; never guess between multiple fields.
+            val nodes = ArrayList<AccessibilityNodeInfo>()
+            collectVisibleEditableNodes(root, nodes)
+            root.recycle()
+
+            val selectedIndex = EditableFieldSelectionPolicy.chooseIndex(
+                nodes.map { node ->
+                    EditableFieldCandidate(
+                        editable = node.isEditable,
+                        password = node.isPassword,
+                        visible = node.isVisibleToUser,
+                        inputFocused = node.isFocused,
+                        accessibilityFocused = node.isAccessibilityFocused
+                    )
+                }
+            )
+            if (selectedIndex != null) {
+                val selected = nodes[selectedIndex]
+                nodes.forEachIndexed { index, node ->
+                    if (index != selectedIndex) node.recycle()
+                }
+                return selected
+            }
+            nodes.forEach { it.recycle() }
         }
         return null
+    }
+
+    private fun collectVisibleEditableNodes(
+        node: AccessibilityNodeInfo,
+        output: MutableList<AccessibilityNodeInfo>
+    ) {
+        if (node.isEditable && !node.isPassword && node.isVisibleToUser) {
+            output.add(AccessibilityNodeInfo.obtain(node))
+        }
+        for (index in 0 until node.childCount) {
+            val child = node.getChild(index) ?: continue
+            try {
+                collectVisibleEditableNodes(child, output)
+            } finally {
+                child.recycle()
+            }
+        }
     }
 
     /**
