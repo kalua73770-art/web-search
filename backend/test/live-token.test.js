@@ -7,27 +7,27 @@ const {
   GEMINI_TOKEN_URL,
 } = require("../../api/live-token");
 
-test("creates a one-use token constrained to the Transcribe Live model and text transcription", () => {
+test("creates a one-use v1alpha token using the bidiGenerateContentSetup wire field", () => {
   assert.equal(GEMINI_TOKEN_URL, "https://generativelanguage.googleapis.com/v1alpha/auth_tokens");
   const payload = buildGoogleTokenPayload("auto", 0);
   assert.equal(payload.uses, 1);
   assert.equal(payload.newSessionExpireTime, "1970-01-01T00:01:00.000Z");
   assert.equal(payload.expireTime, "1970-01-01T00:15:00.000Z");
-  assert.equal(payload.liveConnectConstraints.model, "gemini-3.5-transcribe-live");
-  assert.deepEqual(payload.liveConnectConstraints.config, {
-    responseModalities: ["TEXT"],
+  assert.deepEqual(payload.bidiGenerateContentSetup, {
+    model: "models/gemini-3.5-transcribe-live",
+    generationConfig: { responseModalities: ["TEXT"] },
     inputAudioTranscription: { languageCodes: [] },
   });
-  assert.equal("bidiGenerateContentSetup" in payload, false);
+  assert.equal("liveConnectConstraints" in payload, false);
 });
 
-test("binds the selected Hindi and English language codes into token constraints", () => {
+test("binds selected Hindi and English language codes into the constrained setup", () => {
   assert.deepEqual(
-    buildGoogleTokenPayload("hi", 0).liveConnectConstraints.config.inputAudioTranscription.languageCodes,
+    buildGoogleTokenPayload("hi", 0).bidiGenerateContentSetup.inputAudioTranscription.languageCodes,
     ["hi-IN"]
   );
   assert.deepEqual(
-    buildGoogleTokenPayload("en", 0).liveConnectConstraints.config.inputAudioTranscription.languageCodes,
+    buildGoogleTokenPayload("en", 0).bidiGenerateContentSetup.inputAudioTranscription.languageCodes,
     ["en-US"]
   );
 });
