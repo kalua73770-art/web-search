@@ -2,7 +2,7 @@ name: Android CI
 
 on:
   push:
-    branches: [main, voiceflow-rebuild]
+    branches: [main, voiceflow-rebuild, feat/voiceflow-base-model-compact-overlay]
   pull_request:
     branches: [main]
   workflow_dispatch:
