@@ -58,7 +58,7 @@ class GeminiLiveTranscriber(
     @Throws(IOException::class)
     fun connect() {
         val token = requestEphemeralToken()
-        val url = ("wss://generativelanguage.googleapis.com/" + WS_PATH)
+        val url = ("https://generativelanguage.googleapis.com/" + WS_PATH)
             .toHttpUrl()
             .newBuilder()
             .addQueryParameter("access_token", token)
