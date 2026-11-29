@@ -64,6 +64,7 @@ class VoiceFlowOverlayService : Service() {
     @Volatile private var recording = false
     @Volatile private var processing = false
     @Volatile private var connectionConnecting = false
+    @Volatile private var connectionGeneration = 0
     @Volatile private var pendingStartRequested = false
     @Volatile private var serviceStopping = false
 
@@ -254,26 +255,29 @@ class VoiceFlowOverlayService : Service() {
         }
 
         connectionConnecting = true
+        val attempt = ++connectionGeneration
         renderState("CONNECT")
         val language = getSharedPreferences("voiceflow", Context.MODE_PRIVATE)
             .getString("language", "auto") ?: "auto"
         VoiceFlowLog.info(this, "Opening persistent Gemini Live connection; language=" + language + ".")
 
         worker.execute {
-            var session: GeminiLiveTranscriber? = null
+            var failedSession: GeminiLiveTranscriber? = null
             try {
-                session = GeminiLiveTranscriber(language) {
+                val session = GeminiLiveTranscriber(language) {
                     mainHandler.post {
                         if (recording) renderState("HEARING")
                     }
                 }
+                failedSession = session
                 session.connect()
-                if (serviceStopping) {
+                if (serviceStopping || attempt != connectionGeneration) {
                     session.cancel()
                     return@execute
                 }
                 transcriber = session
                 mainHandler.post {
+                    if (attempt != connectionGeneration) return@post
                     connectionConnecting = false
                     if (serviceStopping) return@post
                     VoiceFlowLog.info(this, "Gemini Live warm connection ready for tap-to-talk.")
@@ -285,8 +289,9 @@ class VoiceFlowOverlayService : Service() {
                     }
                 }
             } catch (error: Exception) {
-                session?.cancel()
+                failedSession?.cancel()
                 mainHandler.post {
+                    if (attempt != connectionGeneration) return@post
                     connectionConnecting = false
                     pendingStartRequested = false
                     if (!serviceStopping) {
@@ -315,10 +320,11 @@ class VoiceFlowOverlayService : Service() {
         processing = true
         renderState("CONNECT")
         worker.execute {
-            var newRecorder: AudioRecorder? = null
+            var failedRecorder: AudioRecorder? = null
             try {
                 session.beginNewTurn()
-                newRecorder = AudioRecorder(this)
+                val newRecorder = AudioRecorder(this)
+                failedRecorder = newRecorder
                 newRecorder.start { pcm -> session.sendPcmChunk(pcm) }
                 recorder = newRecorder
 
@@ -333,7 +339,7 @@ class VoiceFlowOverlayService : Service() {
                     VoiceFlowLog.info(this, "Gemini Live microphone is streaming; tap the mic again to finish.")
                 }
             } catch (error: Exception) {
-                newRecorder?.cancel()
+                failedRecorder?.cancel()
                 session.cancel()
                 if (transcriber === session) transcriber = null
                 recorder = null
@@ -455,6 +461,7 @@ class VoiceFlowOverlayService : Service() {
     }
 
     private fun closeLiveSession() {
+        connectionGeneration += 1
         try { transcriber?.cancel() } catch (_: Exception) { }
         transcriber = null
         connectionConnecting = false
