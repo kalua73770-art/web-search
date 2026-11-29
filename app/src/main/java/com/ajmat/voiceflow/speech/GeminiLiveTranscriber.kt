@@ -48,7 +48,7 @@ class GeminiLiveTranscriber(
     private val setupLatch = CountDownLatch(1)
     private val failure = AtomicReference<String?>(null)
     private val connectionStage = AtomicReference("not_started")
-    private val transcriptLock = Any()
+    private val transcriptLock = java.lang.Object()
     private var finalTranscript = ""
     private var interimTranscript = ""
     private var finalTranscriptFinished = false
@@ -161,8 +161,8 @@ class GeminiLiveTranscriber(
                     // A close before setupComplete is a completed failure, not a setup timeout.
                     setupLatch.countDown()
                 }
-                if (!closed && code != 1000) {
-                    failure.compareAndSet(null, "Gemini Live closed (code " + code + "). " + reason)
+                if (!closed) {
+                    failure.compareAndSet(null, "Gemini Live closed unexpectedly (code " + code + "). " + reason)
                     synchronized(transcriptLock) { transcriptLock.notifyAll() }
                 }
             }
@@ -233,7 +233,7 @@ class GeminiLiveTranscriber(
             connectionStage.set("invalid_server_message")
             failure.compareAndSet(null, "Could not read Gemini Live response.")
             setupLatch.countDown()
-            finalLatch.countDown()
+            synchronized(transcriptLock) { transcriptLock.notifyAll() }
         }
     }
 
