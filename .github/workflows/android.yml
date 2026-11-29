@@ -16,7 +16,7 @@ env:
 
 jobs:
   build:
-    name: Build and test Ajmat VoiceFlow
+    name: Test and build Ajmat VoiceFlow
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -28,6 +28,9 @@ jobs:
         with:
           distribution: temurin
           java-version: "17"
+
+      - name: Test Vercel Gemini token broker
+        run: node --test backend/test/*.test.js
 
       - name: Install Android command-line tools and SDK packages
         shell: bash
@@ -43,9 +46,7 @@ jobs:
           sdkmanager --sdk_root="$ANDROID_HOME" --install \
             "platform-tools" \
             "platforms;android-35" \
-            "build-tools;35.0.0" \
-            "cmake;3.22.1" \
-            "ndk;27.2.12479018"
+            "build-tools;35.0.0"
           echo "$ANDROID_HOME/cmdline-tools/latest/bin" >> "$GITHUB_PATH"
           echo "$ANDROID_HOME/platform-tools" >> "$GITHUB_PATH"
 
@@ -54,7 +55,7 @@ jobs:
         with:
           gradle-version: "8.9"
 
-      - name: Run unit tests
+      - name: Run Android unit tests
         run: gradle --no-daemon :app:testDebugUnitTest
 
       - name: Build debug APK

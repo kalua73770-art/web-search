@@ -15,58 +15,30 @@ import android.view.View
 import android.widget.AdapterView
 import android.widget.ArrayAdapter
 import android.widget.Button
-import android.widget.EditText
 import android.widget.LinearLayout
-import android.widget.ProgressBar
 import android.widget.ScrollView
-import android.widget.SeekBar
 import android.widget.Spinner
 import android.widget.TextView
 import android.widget.Toast
 import com.ajmat.voiceflow.logging.VoiceFlowLog
 import com.ajmat.voiceflow.overlay.VoiceFlowOverlayService
-import com.ajmat.voiceflow.speech.ModelCatalog
-import com.ajmat.voiceflow.speech.ModelDownloader
-import java.io.File
+import com.ajmat.voiceflow.speech.GeminiLiveTranscriber
+import java.net.HttpURLConnection
+import java.net.URL
 
 class MainActivity : Activity() {
     private val preferences by lazy { getSharedPreferences("voiceflow", MODE_PRIVATE) }
-    private lateinit var modelStatus: TextView
     private lateinit var permissionStatus: TextView
-    private lateinit var progress: ProgressBar
-    private lateinit var modelPicker: Spinner
-    private lateinit var languagePicker: Spinner
-    private lateinit var endpointInput: EditText
-    private lateinit var timeoutLabel: TextView
-    private lateinit var timeoutSeek: SeekBar
-    private lateinit var downloadButton: Button
-    private lateinit var overlayButton: Button
+    private lateinit var cloudStatus: TextView
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         VoiceFlowLog.installCrashHandler(applicationContext)
-        val baseDefaultApplied = preferences.getBoolean("base_default_applied_130", false)
-        val savedModelId = preferences.getString("model_id", null)
-        val resolvedModelId = com.ajmat.voiceflow.speech.ModelSelectionPolicy
-            .initialModelId(savedModelId, baseDefaultApplied)
-        if (!baseDefaultApplied || savedModelId != resolvedModelId) {
-            preferences.edit()
-                .putString("model_id", resolvedModelId)
-                .putString("model_file", ModelCatalog.byId(resolvedModelId).fileName)
-                .putBoolean("base_default_applied_130", true)
-                .apply()
-            if (!baseDefaultApplied) {
-                File(File(filesDir, "models"), "ggml-tiny-q5_1.bin").delete()
-                File(File(filesDir, "models"), "ggml-tiny-q5_1.bin.part").delete()
-                VoiceFlowLog.info(this, "Version 1.3.0 default model set to Base Q5; obsolete Tiny Q5 cache removed.")
-            } else {
-                VoiceFlowLog.info(this, "Legacy model preference migrated to " + resolvedModelId + ".")
-            }
-        }
-        VoiceFlowLog.info(this, "Ajmat VoiceFlow v2 settings opened.")
+        VoiceFlowLog.info(this, "Ajmat VoiceFlow 1.4.0 cloud-only settings opened.")
         buildScreen()
         requestPermissionsIfNeeded()
-        refreshStatus()
+        updatePermissionStatus()
+        checkCloudStatus()
     }
 
     override fun onResume() {
@@ -82,163 +54,106 @@ class MainActivity : Activity() {
         val scroll = ScrollView(this).apply { addView(content) }
 
         content.addView(label("Ajmat VoiceFlow", 27f, true))
-        content.addView(label("Use your Samsung Keyboard. VoiceFlow is a voice tool, not a replacement keyboard.", 15f, false))
+        content.addView(label(
+            "Cloud voice typing powered by Gemini 3.5 Transcribe Live. Samsung Keyboard stays your normal keyboard.",
+            15f,
+            false
+        ))
         content.addView(space(14))
 
-        content.addView(label("1. Prepare offline speech recognition", 18f, true))
-        content.addView(label("Base Q5 is the balanced default for Hindi + English. Small Q5 is larger and prioritizes accuracy.", 13f, false))
-        modelPicker = Spinner(this)
-        val labels = ModelCatalog.models.map { it.title + " (" + it.approximateSize + ")" }
-        modelPicker.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, labels)
-        val savedId = preferences.getString("model_id", "base-q5")
-        modelPicker.setSelection(ModelCatalog.models.indexOfFirst { it.id == savedId }.coerceAtLeast(0))
-        content.addView(modelPicker)
-
-        downloadButton = button("Download / verify selected model")
-        downloadButton.setOnClickListener { downloadSelectedModel() }
-        content.addView(downloadButton)
-
-        progress = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
-            max = 100
-            visibility = View.GONE
-        }
-        content.addView(progress)
-        modelStatus = label("Checking model…", 13f, false)
-        content.addView(modelStatus)
+        content.addView(label("1. Gemini Live transcription", 19f, true))
+        content.addView(label(
+            "VoiceFlow streams 16 kHz audio to Gemini while you speak. It returns the transcript and inserts it into the focused text field. No offline speech model is required.",
+            14f,
+            false
+        ))
+        cloudStatus = label("Checking cloud connection…", 13f, false)
+        content.addView(cloudStatus)
+        content.addView(button("Check Gemini cloud connection").apply { setOnClickListener { checkCloudStatus() } })
 
         content.addView(label("Recognition language", 14f, true))
-        languagePicker = Spinner(this)
-        val languageLabels = listOf("Auto detect (Hindi + English)", "Hindi only", "English only")
-        languagePicker.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, languageLabels)
+        val languagePicker = Spinner(this)
+        languagePicker.adapter = ArrayAdapter(
+            this,
+            android.R.layout.simple_spinner_dropdown_item,
+            listOf("Auto detect (recommended)", "Hindi", "English")
+        )
         val savedLanguage = preferences.getString("language", "auto")
-        languagePicker.setSelection(when (savedLanguage) {
-            "hi" -> 1
-            "en" -> 2
-            else -> 0
-        })
+        languagePicker.setSelection(when (savedLanguage) { "hi" -> 1; "en" -> 2; else -> 0 })
         languagePicker.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
             override fun onNothingSelected(parent: AdapterView<*>?) = Unit
             override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
-                val language = when (position) {
-                    1 -> "hi"
-                    2 -> "en"
-                    else -> "auto"
-                }
+                val language = when (position) { 1 -> "hi"; 2 -> "en"; else -> "auto" }
                 preferences.edit().putString("language", language).apply()
-                VoiceFlowLog.info(this@MainActivity, "Recognition language set to " + language + ".")
             }
         }
         content.addView(languagePicker)
 
         content.addView(space(18))
-        content.addView(label("2. Start floating voice typing", 18f, true))
+        content.addView(label("2. Floating voice control", 19f, true))
         content.addView(label(
-            "Keep Samsung Keyboard selected. Enable Paste Helper in Android Accessibility settings once, then start VoiceFlow once. The compact mic appears when the keyboard is open in an editable field. Tap the mic to speak; tap it again to finish. VoiceFlow transcribes and inserts the text. The foreground notification keeps the service active; microphone capture starts only after you tap the mic.",
-            13f,
+            "Allow microphone and Display over other apps. Start VoiceFlow once. Open any text field; the compact floating control appears when the keyboard is visible. Tap the mic to start and tap the checkmark to finish.",
+            14f,
             false
         ))
         permissionStatus = label("", 13f, false)
         content.addView(permissionStatus)
-
-        overlayButton = button("Enable / show floating mic")
-        overlayButton.setOnClickListener { startOverlay() }
-        content.addView(overlayButton)
+        content.addView(button("Enable / show floating mic").apply { setOnClickListener { startOverlay() } })
         content.addView(button("Disable floating voice service").apply {
             setOnClickListener {
                 try {
-                    startService(Intent(this@MainActivity, VoiceFlowOverlayService::class.java).setAction(VoiceFlowOverlayService.ACTION_STOP))
-                    Toast.makeText(this@MainActivity, "VoiceFlow background service disabled.", Toast.LENGTH_SHORT).show()
+                    startService(Intent(this@MainActivity, VoiceFlowOverlayService::class.java)
+                        .setAction(VoiceFlowOverlayService.ACTION_STOP))
                 } catch (error: Exception) {
                     VoiceFlowLog.error(this@MainActivity, "Could not disable floating voice service.", error)
                 }
             }
         })
-
-        content.addView(button("Allow Display over other apps").apply {
-            setOnClickListener { openOverlayPermissionSettings() }
-        })
+        content.addView(button("Allow Display over other apps").apply { setOnClickListener { openOverlayPermissionSettings() } })
 
         content.addView(space(18))
-        content.addView(label("3. Optional Samsung / Android voice input provider", 18f, true))
+        content.addView(label("3. Keyboard paste helper", 19f, true))
         content.addView(label(
-            "VoiceFlow also registers as an Android speech-recognition service. Open system Voice Input settings and select Ajmat VoiceFlow if Android/Samsung lists it. Some Samsung Keyboard versions only allow Samsung or Google voice providers; in that case use the floating panel above. Samsung Keyboard itself is never replaced.",
-            13f,
+            "Enable Ajmat VoiceFlow in Android Accessibility settings. The helper checks keyboard visibility and focused editable fields, then inserts only the final transcript. It does not read or store the text already in the field. Without it, the transcript is copied to the clipboard.",
+            14f,
             false
         ))
-        content.addView(button("Open system Voice Input settings").apply {
-            setOnClickListener { openVoiceInputSettings() }
+        content.addView(button("Open Accessibility settings").apply {
+            setOnClickListener { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
         })
-
-        content.addView(space(18))
-        content.addView(label("4. Keyboard detection and automatic insertion", 18f, true))
-        content.addView(label(
-            "Enable Ajmat VoiceFlow under Android Accessibility settings. This opt-in helper detects only whether a keyboard and an editable field are present, and pastes the final transcript into the focused field. It does not read or store what you type. If Android blocks the service for a sideloaded app, open App info > three-dot menu > Allow restricted settings, then enable VoiceFlow in Accessibility. Without this helper, manual floating mode and clipboard paste remain available.",
-            13f,
-            false
-        ))
         content.addView(button("Open App info — Allow restricted settings").apply {
             setOnClickListener {
-                VoiceFlowLog.info(this@MainActivity, "Opening app info for Android restricted-settings permission.")
                 startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:" + packageName)))
             }
         })
-        content.addView(button("Open Accessibility settings").apply {
+
+        content.addView(space(18))
+        content.addView(label("4. Optional Android voice provider", 19f, true))
+        content.addView(label(
+            "VoiceFlow also registers as an Android speech-recognition provider. Samsung Keyboard may or may not list third-party providers; the floating control is the primary method.",
+            14f,
+            false
+        ))
+        content.addView(button("Open system Voice Input settings").apply {
             setOnClickListener {
-                VoiceFlowLog.info(this@MainActivity, "Opening Accessibility settings at user request.")
-                startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                try { startActivity(Intent(Settings.ACTION_VOICE_INPUT_SETTINGS)) }
+                catch (_: Exception) { startActivity(Intent(Settings.ACTION_SETTINGS)) }
             }
         })
 
         content.addView(space(18))
-        content.addView(label("5. Optional online fallback", 18f, true))
+        content.addView(label("5. Diagnostics", 19f, true))
         content.addView(label(
-            "Leave this empty for fully offline recognition. To use online-first mode, enter your own HTTPS endpoint that accepts multipart fields audio and language and returns a JSON response with a text field. Errors/timeouts fall back to the downloaded offline model.",
+            "Local logs contain connection status, timings, audio byte counts and errors. Spoken words and microphone audio are not written to logs.",
             13f,
             false
         ))
-        endpointInput = EditText(this).apply {
-            hint = "https://your-server.example/transcribe"
-            setSingleLine(true)
-            textSize = 14f
-            setText(preferences.getString("endpoint", ""))
-            inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_URI
-        }
-        content.addView(endpointInput)
-
-        val savedTimeout = (preferences.getInt("timeout_ms", 20_000) / 1000).coerceIn(5, 60)
-        timeoutLabel = label("Online timeout: " + savedTimeout + "s", 13f, false)
-        content.addView(timeoutLabel)
-        timeoutSeek = SeekBar(this).apply {
-            max = 55
-            progress = savedTimeout - 5
-            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-                override fun onProgressChanged(seekBar: SeekBar?, value: Int, fromUser: Boolean) {
-                    timeoutLabel.text = "Online timeout: " + (value + 5) + "s"
-                }
-                override fun onStartTrackingTouch(seekBar: SeekBar?) = Unit
-                override fun onStopTrackingTouch(seekBar: SeekBar?) = Unit
-            })
-        }
-        content.addView(timeoutSeek)
-        content.addView(button("Save online settings").apply {
-            setOnClickListener { saveSettings() }
-        })
-
-        content.addView(space(18))
-        content.addView(label("6. Diagnostics", 18f, true))
-        content.addView(label(
-            "VoiceFlow records app status, timings, audio byte counts, model failures, and full exception details here. It does not log your spoken words or save recordings.",
-            13f,
-            false
-        ))
-        content.addView(button("View logs and diagnostics").apply {
-            setOnClickListener { showLogs() }
-        })
+        content.addView(button("View logs and diagnostics").apply { setOnClickListener { showLogs() } })
         content.addView(button("Copy diagnostic logs").apply {
             setOnClickListener {
                 val clipboard = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
                 clipboard.setPrimaryClip(ClipData.newPlainText("Ajmat VoiceFlow diagnostics", VoiceFlowLog.read(this@MainActivity)))
-                Toast.makeText(this@MainActivity, "Logs copied. Share them when reporting an error.", Toast.LENGTH_LONG).show()
+                Toast.makeText(this@MainActivity, "Logs copied.", Toast.LENGTH_SHORT).show()
             }
         })
         content.addView(button("Clear diagnostic logs").apply {
@@ -257,25 +172,11 @@ class MainActivity : Activity() {
 
         content.addView(space(14))
         content.addView(label(
-            "Privacy: audio is recorded only after you start the mic. Temporary files are deleted after recognition. Offline mode sends no audio over the network.",
+            "Network required: recordings are sent to Google Gemini Live while you speak. The Gemini API key is kept on the Vercel server; this app receives a short-lived session token only.",
             12f,
             false
         ))
         setContentView(scroll)
-    }
-
-    private fun saveSettings() {
-        val endpoint = endpointInput.text.toString().trim()
-        if (endpoint.isNotEmpty() && !endpoint.startsWith("https://")) {
-            Toast.makeText(this, "Online endpoint must start with https://", Toast.LENGTH_LONG).show()
-            return
-        }
-        preferences.edit()
-            .putString("endpoint", endpoint)
-            .putInt("timeout_ms", (timeoutSeek.progress + 5) * 1000)
-            .apply()
-        VoiceFlowLog.info(this, "Online settings saved; endpointConfigured=" + endpoint.isNotEmpty() + ".")
-        Toast.makeText(this, "Settings saved.", Toast.LENGTH_SHORT).show()
     }
 
     private fun startOverlay() {
@@ -284,50 +185,80 @@ class MainActivity : Activity() {
             Toast.makeText(this, "Allow microphone permission, then tap Start again.", Toast.LENGTH_LONG).show()
             return
         }
-        val model = ModelCatalog.byId(preferences.getString("model_id", "base-q5"))
-        val modelFile = File(File(filesDir, "models"), model.fileName)
-        if (!modelFile.isFile || modelFile.length() < model.minimumBytes) {
-            Toast.makeText(this, "Download the offline model first.", Toast.LENGTH_LONG).show()
-            VoiceFlowLog.warn(this, "Overlay launch blocked: selected model is not installed.")
-            return
-        }
         if (!Settings.canDrawOverlays(this)) {
             openOverlayPermissionSettings()
             Toast.makeText(this, "Allow Display over other apps, then tap Start again.", Toast.LENGTH_LONG).show()
             return
         }
-
         preferences.edit().putBoolean("overlay_enabled", true).apply()
-        val intent = Intent(this, VoiceFlowOverlayService::class.java)
         try {
+            val intent = Intent(this, VoiceFlowOverlayService::class.java)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) startForegroundService(intent) else startService(intent)
-            VoiceFlowLog.info(this, "User requested floating voice panel.")
+            VoiceFlowLog.info(this, "User enabled Gemini Live floating control.")
         } catch (error: Exception) {
-            VoiceFlowLog.error(this, "Unable to start floating voice panel.", error)
+            VoiceFlowLog.error(this, "Unable to start Gemini Live floating control.", error)
             Toast.makeText(this, error.message ?: "Could not start VoiceFlow.", Toast.LENGTH_LONG).show()
         }
     }
 
+    private fun checkCloudStatus() {
+        cloudStatus.text = "Checking Vercel token server…"
+        Thread {
+            var connection: HttpURLConnection? = null
+            try {
+                connection = (URL(GeminiLiveTranscriber.HEALTH_ENDPOINT).openConnection() as HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    connectTimeout = 8_000
+                    readTimeout = 8_000
+                }
+                val response = connection.inputStream.bufferedReader().use { it.readText() }
+                val configured = org.json.JSONObject(response).optBoolean("configured")
+                runOnUiThread {
+                    cloudStatus.text = if (configured) {
+                        "Cloud server ready · Gemini API key detected."
+                    } else {
+                        "Vercel server is online · Gemini API key still needs to be added."
+                    }
+                }
+            } catch (error: Exception) {
+                runOnUiThread { cloudStatus.text = "Cloud check failed: " + (error.message ?: "network error") }
+            } finally {
+                connection?.disconnect()
+            }
+        }.start()
+    }
+
     private fun openOverlayPermissionSettings() {
         try {
-            startActivity(
-                Intent(
-                    Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                    Uri.parse("package:" + packageName)
-                )
-            )
+            startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:" + packageName)))
         } catch (error: Exception) {
             VoiceFlowLog.error(this, "Could not open overlay permission settings.", error)
             Toast.makeText(this, "Open Settings > Apps > Special access > Display over other apps.", Toast.LENGTH_LONG).show()
         }
     }
 
-    private fun openVoiceInputSettings() {
-        try {
-            startActivity(Intent(Settings.ACTION_VOICE_INPUT_SETTINGS))
-        } catch (error: Exception) {
-            VoiceFlowLog.error(this, "Could not open Voice Input settings.", error)
-            startActivity(Intent(Settings.ACTION_SETTINGS))
+    private fun updatePermissionStatus() {
+        if (!::permissionStatus.isInitialized) return
+        val microphone = checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        val overlay = Settings.canDrawOverlays(this)
+        val enabledServices = Settings.Secure.getString(
+            contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
+        ).orEmpty()
+        val expected = packageName + "/com.ajmat.voiceflow.accessibility.VoiceFlowAccessibilityService"
+        val helper = enabledServices.split(':').any { it.equals(expected, ignoreCase = true) }
+        permissionStatus.text = "Microphone: " + (if (microphone) "allowed" else "not allowed") +
+            " · Overlay: " + (if (overlay) "allowed" else "not allowed") +
+            " · Paste helper: " + (if (helper) "enabled" else "not enabled")
+    }
+
+    private fun requestPermissionsIfNeeded() {
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 7001)
+        }
+        if (Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 7002)
         }
     }
 
@@ -342,98 +273,12 @@ class MainActivity : Activity() {
             addView(text)
             layoutParams = LinearLayout.LayoutParams(-1, dp(440))
         }
-        AlertDialog.Builder(this)
-            .setTitle("VoiceFlow diagnostics")
-            .setView(scroll)
+        AlertDialog.Builder(this).setTitle("VoiceFlow diagnostics").setView(scroll)
             .setPositiveButton("Close", null)
             .setNeutralButton("Copy") { _, _ ->
                 val clipboard = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
                 clipboard.setPrimaryClip(ClipData.newPlainText("VoiceFlow logs", text.text))
-                Toast.makeText(this, "Logs copied.", Toast.LENGTH_SHORT).show()
-            }
-            .show()
-    }
-
-    private fun downloadSelectedModel() {
-        val model = ModelCatalog.models[modelPicker.selectedItemPosition]
-        downloadButton.isEnabled = false
-        progress.visibility = View.VISIBLE
-        progress.progress = 0
-        modelStatus.text = "Downloading " + model.title + "…"
-        VoiceFlowLog.info(this, "Model download started: " + model.id + ".")
-
-        Thread {
-            try {
-                val file = ModelDownloader.download(this, model) { downloaded, total ->
-                    runOnUiThread {
-                        if (total > 0L) {
-                            progress.progress = ((downloaded * 100) / total).toInt().coerceIn(0, 100)
-                        }
-                        modelStatus.text = "Downloaded " + (downloaded / 1_000_000) + " MB"
-                    }
-                }
-                preferences.edit()
-                    .putString("model_id", model.id)
-                    .putString("model_file", file.name)
-                    .apply()
-                VoiceFlowLog.info(this, "Model download/verification complete: " + model.id + ", bytes=" + file.length() + ".")
-                runOnUiThread {
-                    progress.progress = 100
-                    modelStatus.text = "Ready: " + model.title
-                    downloadButton.isEnabled = true
-                    Toast.makeText(this, "Offline model is ready.", Toast.LENGTH_LONG).show()
-                }
-            } catch (error: Exception) {
-                VoiceFlowLog.error(this, "Model download failed: " + model.id + ".", error)
-                runOnUiThread {
-                    modelStatus.text = "Download error: " + (error.message ?: "unknown error")
-                    downloadButton.isEnabled = true
-                    progress.visibility = View.GONE
-                }
-            }
-        }.start()
-    }
-
-    private fun refreshStatus() {
-        if (!::modelStatus.isInitialized) return
-        val model = ModelCatalog.byId(preferences.getString("model_id", "small-q5"))
-        val file = File(File(filesDir, "models"), model.fileName)
-        modelStatus.text = if (file.exists() && file.length() >= model.minimumBytes) {
-            "Offline model ready: " + model.title
-        } else {
-            "Offline model not downloaded yet."
-        }
-        updatePermissionStatus()
-    }
-
-    private fun updatePermissionStatus() {
-        if (!::permissionStatus.isInitialized) return
-        val microphone = checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
-        val overlay = Settings.canDrawOverlays(this)
-        val pasteHelper = isPasteHelperEnabled()
-        permissionStatus.text = "Microphone: " + (if (microphone) "allowed" else "not allowed") +
-            "  •  Display over apps: " + (if (overlay) "allowed" else "not allowed") +
-            "  •  Keyboard helper: " + (if (pasteHelper) "enabled" else "not enabled")
-    }
-
-    private fun isPasteHelperEnabled(): Boolean {
-        val enabledServices = Settings.Secure.getString(
-            contentResolver,
-            Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
-        ).orEmpty()
-        val expected = packageName + "/com.ajmat.voiceflow.accessibility.VoiceFlowAccessibilityService"
-        return enabledServices.split(':').any { it.equals(expected, ignoreCase = true) }
-    }
-
-    private fun requestPermissionsIfNeeded() {
-        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 7001)
-        }
-        if (Build.VERSION.SDK_INT >= 33 &&
-            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
-        ) {
-            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 7002)
-        }
+            }.show()
     }
 
     private fun label(text: String, size: Float, bold: Boolean) = TextView(this).apply {
