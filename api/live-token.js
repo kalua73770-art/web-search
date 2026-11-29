@@ -31,16 +31,17 @@ function buildGoogleTokenPayload(language, now = Date.now()) {
       ? ["en-US"]
       : [];
 
+  // v1alpha REST accepts the wire-level bidiGenerateContentSetup field.
+  // The SDK's liveConnectConstraints property is converted to this shape
+  // before it is sent; posting the SDK property directly is rejected.
   return {
     uses: 1,
     newSessionExpireTime: new Date(now + 60_000).toISOString(),
     expireTime: new Date(now + 15 * 60_000).toISOString(),
-    liveConnectConstraints: {
-      model: MODEL.replace(/^models\//, ""),
-      config: {
-        responseModalities: ["TEXT"],
-        inputAudioTranscription: { languageCodes },
-      },
+    bidiGenerateContentSetup: {
+      model: MODEL,
+      generationConfig: { responseModalities: ["TEXT"] },
+      inputAudioTranscription: { languageCodes },
     },
   };
 }
