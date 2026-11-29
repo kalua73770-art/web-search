@@ -4,9 +4,12 @@ const {
   MODEL,
   normalizeLanguage,
   buildGoogleTokenPayload,
+  parseGeminiApiKeys,
+  GEMINI_TOKEN_URL,
 } = require("../../api/live-token");
 
-test("locks token to Gemini 3.5 Transcribe Live and verbatim text output", () => {
+test("uses the v1alpha ephemeral-token endpoint and locks Live constraints", () => {
+  assert.equal(GEMINI_TOKEN_URL, "https://generativelanguage.googleapis.com/v1alpha/auth_tokens");
   const payload = buildGoogleTokenPayload("auto", 0);
   assert.equal(payload.uses, 1);
   assert.equal(payload.liveConnectConstraints.model, MODEL);
@@ -30,6 +33,11 @@ test("Hindi and English selections map to explicit BCP-47 language tags", () => 
     buildGoogleTokenPayload("english", 0).liveConnectConstraints.config.inputAudioTranscription.languageCodes,
     ["en-US"],
   );
+});
+
+test("parses comma-separated API keys, trims whitespace, and ignores empty entries", () => {
+  assert.deepEqual(parseGeminiApiKeys(" KEY_ONE ,KEY_TWO,, KEY_THREE "), ["KEY_ONE", "KEY_TWO", "KEY_THREE"]);
+  assert.deepEqual(parseGeminiApiKeys(" , , "), []);
 });
 
 test("ephemeral token permits one session, with a one-minute start window and 15-minute lifetime", () => {
