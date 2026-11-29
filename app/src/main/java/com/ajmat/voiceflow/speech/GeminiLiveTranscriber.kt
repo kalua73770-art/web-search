@@ -27,17 +27,15 @@ class GeminiLiveTranscriber(
     private val onPartialTranscript: (String) -> Unit = {}
 ) {
     companion object {
-        const val TOKEN_ENDPOINT = "https://ajmat-voiceflow.vercel.app/api/live-token"
-        const val HEALTH_ENDPOINT = "https://ajmat-voiceflow.vercel.app/api/health"
         const val MODEL = "models/gemini-3.5-transcribe-live"
         private const val WS_PATH =
             "ws/google.ai.generativelanguage.v1alpha.GenerativeService.BidiGenerateContentConstrained"
         private const val PCM_MIME = "audio/pcm;rate=16000"
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
         private val tokenHttp = OkHttpClient.Builder()
-            .connectTimeout(15, TimeUnit.SECONDS)
-            .readTimeout(20, TimeUnit.SECONDS)
-            .callTimeout(30, TimeUnit.SECONDS)
+            .connectTimeout(6, TimeUnit.SECONDS)
+            .readTimeout(8, TimeUnit.SECONDS)
+            .callTimeout(12, TimeUnit.SECONDS)
             .build()
         private val liveHttp = OkHttpClient.Builder()
             .connectTimeout(15, TimeUnit.SECONDS)
@@ -286,26 +284,38 @@ class GeminiLiveTranscriber(
 
     @Throws(IOException::class)
     private fun requestEphemeralToken(): String {
-        val body = JSONObject().put("language", normalizeLanguage(language)).toString()
-            .toRequestBody(JSON_MEDIA_TYPE)
-        val request = Request.Builder()
-            .url(TOKEN_ENDPOINT)
-            .post(body)
-            .header("Accept", "application/json")
-            .build()
-        tokenHttp.newCall(request).execute().use { response ->
-            val responseText = response.body?.string().orEmpty()
-            val json = try { JSONObject(responseText) } catch (_: Exception) { JSONObject() }
-            if (!response.isSuccessful) {
-                val error = json.optJSONObject("error")
-                throw IOException(error?.optString("message") ?: "Token server error: HTTP " + response.code)
+        var lastError: IOException? = null
+        for (endpoint in VoiceFlowEndpoints.tokenEndpoints) {
+            val body = JSONObject().put("language", normalizeLanguage(language)).toString()
+                .toRequestBody(JSON_MEDIA_TYPE)
+            val request = Request.Builder()
+                .url(endpoint)
+                .post(body)
+                .header("Accept", "application/json")
+                .build()
+            try {
+                tokenHttp.newCall(request).execute().use { response ->
+                    val responseText = response.body?.string().orEmpty()
+                    val json = try { JSONObject(responseText) } catch (_: Exception) { JSONObject() }
+                    if (!response.isSuccessful) {
+                        val error = json.optJSONObject("error")
+                        throw IOException(
+                            error?.optString("message")
+                                ?: "Token server returned HTTP " + response.code
+                        )
+                    }
+                    val token = json.optString("token")
+                    if (!token.startsWith("auth_tokens/")) {
+                        throw IOException("Token server returned an invalid Gemini session token.")
+                    }
+                    return token
+                }
+            } catch (error: IOException) {
+                val host = endpoint.substringAfter("https://").substringBefore("/")
+                lastError = IOException("Token request via $host failed: " + (error.message ?: "network error"), error)
             }
-            val token = json.optString("token")
-            if (!token.startsWith("auth_tokens/")) {
-                throw IOException("Token server returned an invalid Gemini session token.")
-            }
-            return token
         }
+        throw lastError ?: IOException("Could not reach the VoiceFlow token gateway.")
     }
 
     private fun normalizeLanguage(value: String): String =
