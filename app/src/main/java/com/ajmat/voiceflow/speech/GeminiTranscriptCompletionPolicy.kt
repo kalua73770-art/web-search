@@ -11,7 +11,7 @@ package com.ajmat.voiceflow.speech
 object GeminiTranscriptCompletionPolicy {
     const val EXPLICIT_FINISHED_QUIET_MS = 450L
     const val TURN_COMPLETE_QUIET_MS = 750L
-    const val FALLBACK_QUIET_MS = 1_500L
+    const val FALLBACK_QUIET_MS = 2_000L
 
     fun requiredQuietMs(finalFinished: Boolean, turnComplete: Boolean): Long =
         when {
