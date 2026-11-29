@@ -14,9 +14,9 @@ import org.json.JSONObject
 import java.io.File
 import java.io.FileInputStream
 import java.io.IOException
-import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
+import android.os.SystemClock
 
 /**
  * Direct phone-to-Gemini streaming client. The long-lived API key is never
@@ -45,12 +45,14 @@ class GeminiLiveTranscriber(
     }
 
     private val setupLatch = CountDownLatch(1)
-    @Volatile private var finalLatch = CountDownLatch(1)
     private val failure = AtomicReference<String?>(null)
     private val connectionStage = AtomicReference("not_started")
     private val transcriptLock = Any()
     private var finalTranscript = ""
     private var interimTranscript = ""
+    private var finalTranscriptFinished = false
+    private var turnCompleteReceived = false
+    private var lastFinalTranscriptAtMs = 0L
     @Volatile private var socket: WebSocket? = null
     @Volatile private var connected = false
     @Volatile private var closed = false
@@ -69,7 +71,9 @@ class GeminiLiveTranscriber(
         synchronized(transcriptLock) {
             finalTranscript = ""
             interimTranscript = ""
-            finalLatch = CountDownLatch(1)
+            finalTranscriptFinished = false
+            turnCompleteReceived = false
+            lastFinalTranscriptAtMs = 0L
         }
         connectionStage.set("ready_for_new_turn")
     }
@@ -134,7 +138,7 @@ class GeminiLiveTranscriber(
                 }.orEmpty()
                 failure.compareAndSet(null, (t.message ?: "Gemini Live WebSocket failed.") + httpDetail)
                 setupLatch.countDown()
-                finalLatch.countDown()
+                synchronized(transcriptLock) { transcriptLock.notifyAll() }
                 connected = false
             }
 
@@ -158,7 +162,7 @@ class GeminiLiveTranscriber(
                 }
                 if (!closed && code != 1000) {
                     failure.compareAndSet(null, "Gemini Live closed (code " + code + "). " + reason)
-                    finalLatch.countDown()
+                    synchronized(transcriptLock) { transcriptLock.notifyAll() }
                 }
             }
         })
@@ -197,10 +201,21 @@ class GeminiLiveTranscriber(
                 val finalText = final?.optString("text").orEmpty().trim()
                 if (finalText.isNotBlank()) {
                     synchronized(transcriptLock) {
-                        finalTranscript = mergeTranscript(finalTranscript, finalText)
+                        finalTranscript = GeminiTranscriptCompletionPolicy.merge(finalTranscript, finalText)
                         interimTranscript = ""
+                        finalTranscriptFinished = finalTranscriptFinished ||
+                            (final?.optBoolean("finished", false) == true)
+                        lastFinalTranscriptAtMs = SystemClock.elapsedRealtime()
+                        transcriptLock.notifyAll()
                     }
-                    finalLatch.countDown()
+                }
+                val turnComplete = serverContent.optBoolean("turnComplete") ||
+                    serverContent.optBoolean("turn_complete")
+                if (turnComplete) {
+                    synchronized(transcriptLock) {
+                        turnCompleteReceived = true
+                        transcriptLock.notifyAll()
+                    }
                 }
             }
             val serverError = root.optJSONObject("error")
@@ -251,21 +266,62 @@ class GeminiLiveTranscriber(
             throw IOException("Could not finish the Gemini audio stream.")
         }
 
-        val turnLatch = finalLatch
-        turnLatch.await(6, TimeUnit.SECONDS)
+        val result = awaitFinalTranscript()
         failure.get()?.let { throw IOException(it) }
-        val result = synchronized(transcriptLock) {
-            if (finalTranscript.isNotBlank()) finalTranscript.trim() else interimTranscript.trim()
-        }
         if (keepSessionOpen) {
             connectionStage.set("ready_for_next_turn")
         } else {
             close()
         }
-        if (result.isBlank()) {
-            throw IOException("Gemini did not return any speech text. Check the microphone and try again.")
-        }
         return result
+    }
+
+    /**
+     * Waits for Gemini's final input transcription instead of inserting the
+     * first partial result. Transcription and turn-complete messages can arrive
+     * independently, so completion is confirmed with a quiet-window debounce.
+     */
+    @Throws(IOException::class)
+    private fun awaitFinalTranscript(): String {
+        val timeoutMs = 25_000L
+        val deadline = SystemClock.elapsedRealtime() + timeoutMs
+        synchronized(transcriptLock) {
+            while (true) {
+                failure.get()?.let { throw IOException(it) }
+                val now = SystemClock.elapsedRealtime()
+                val quietFor = if (lastFinalTranscriptAtMs == 0L) 0L
+                    else now - lastFinalTranscriptAtMs
+                val finalText = finalTranscript.trim()
+                if (GeminiTranscriptCompletionPolicy.isReady(
+                        finalText = finalText,
+                        finalFinished = finalTranscriptFinished,
+                        turnComplete = turnCompleteReceived,
+                        quietForMs = quietFor
+                    )
+                ) {
+                    return finalText
+                }
+
+                val remaining = deadline - now
+                if (remaining <= 0L) {
+                    throw IOException(
+                        if (finalText.isNotBlank()) {
+                            "Gemini transcription did not confirm completion. Please try again; no partial text was inserted."
+                        } else {
+                            "Gemini did not return a completed transcript. Please try again."
+                        }
+                    )
+                }
+
+                val requiredQuiet = GeminiTranscriptCompletionPolicy.requiredQuietMs(
+                    finalFinished = finalTranscriptFinished,
+                    turnComplete = turnCompleteReceived
+                )
+                val quietRemaining = if (lastFinalTranscriptAtMs == 0L) 1_000L
+                    else (requiredQuiet - quietFor).coerceAtLeast(1L)
+                transcriptLock.wait(minOf(remaining, quietRemaining))
+            }
+        }
     }
 
     fun cancel() {
@@ -325,12 +381,6 @@ class GeminiLiveTranscriber(
             else -> "auto"
         }
 
-    private fun mergeTranscript(existing: String, next: String): String {
-        if (existing.isBlank()) return next
-        if (next.startsWith(existing)) return next
-        if (existing.startsWith(next)) return existing
-        return (existing.trimEnd() + " " + next.trimStart()).trim()
-    }
 }
 
 object GeminiWavTranscriber {
