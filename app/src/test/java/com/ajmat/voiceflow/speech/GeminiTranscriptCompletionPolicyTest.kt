@@ -73,7 +73,7 @@ class GeminiTranscriptCompletionPolicyTest {
                 finalText = "complete sentence",
                 finalFinished = false,
                 turnComplete = false,
-                quietForMs = 1_600
+                quietForMs = 2_100
             )
         )
     }
