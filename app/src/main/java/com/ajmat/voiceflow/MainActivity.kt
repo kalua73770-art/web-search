@@ -36,7 +36,7 @@ class MainActivity : Activity() {
         super.onCreate(savedInstanceState)
         VoiceFlowLog.installCrashHandler(applicationContext)
         migrateOfflineModelCache()
-        VoiceFlowLog.info(this, "Ajmat VoiceFlow 1.4.1 cloud-only settings opened.")
+        VoiceFlowLog.info(this, "Ajmat VoiceFlow ${BuildConfig.VERSION_NAME} cloud-only settings opened.")
         buildScreen()
         requestPermissionsIfNeeded()
         updatePermissionStatus()
