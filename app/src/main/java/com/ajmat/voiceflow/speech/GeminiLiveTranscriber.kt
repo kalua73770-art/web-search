@@ -26,7 +26,8 @@ import java.util.concurrent.atomic.AtomicReference
 class GeminiLiveTranscriber(
     private val language: String,
     private val onPartialTranscript: (String) -> Unit = {},
-    private val onGoAway: () -> Unit = {}
+    private val onGoAway: () -> Unit = {},
+    private val onDisconnected: (String) -> Unit = {}
 ) {
     companion object {
         const val MODEL = "models/gemini-3.5-transcribe-live"
@@ -43,7 +44,7 @@ class GeminiLiveTranscriber(
             .connectTimeout(15, TimeUnit.SECONDS)
             .readTimeout(0, TimeUnit.MILLISECONDS)
             .writeTimeout(20, TimeUnit.SECONDS)
-            .pingInterval(25, TimeUnit.SECONDS)
+            .pingInterval(15, TimeUnit.SECONDS)
             .build()
     }
 
@@ -63,6 +64,7 @@ class GeminiLiveTranscriber(
     @Volatile private var authToken: String? = null
     @Volatile private var sessionResumptionHandle: String? = null
     @Volatile private var socketGeneration = 0
+    @Volatile private var disconnectNotifiedGeneration = -1
     @Volatile private var goAwayNotified = false
 
     val isConnected: Boolean
@@ -93,29 +95,11 @@ class GeminiLiveTranscriber(
         val token = requestEphemeralToken()
         authToken = token
         connectionStage.set("opening_websocket")
-        openSocket(token, handle = null)
-    }
-
-    /**
-     * Proactively resumes the same Gemini conversation after GoAway.
-     * The ephemeral token authorizes resumption; no new token is consumed.
-     */
-    @Synchronized
-    @Throws(IOException::class)
-    fun resumeSession() {
-        if (closed) throw IOException("Gemini Live session was closed.")
-        val token = authToken ?: throw IOException("Gemini Live resume token is unavailable.")
-        val handle = sessionResumptionHandle
-            ?: throw IOException("Gemini has not provided a resumable session handle.")
-        failure.set(null)
-        connected = false
-        goAwayNotified = false
-        connectionStage.set("resuming_session")
-        openSocket(token, handle)
+        openSocket(token)
     }
 
     @Throws(IOException::class)
-    private fun openSocket(token: String, handle: String?) {
+    private fun openSocket(token: String) {
         val generation: Int
         val previousSocket: WebSocket?
         synchronized(this) {
@@ -136,7 +120,7 @@ class GeminiLiveTranscriber(
         val newSocket = liveHttp.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
                 if (generation != socketGeneration) return
-                connectionStage.set(if (handle.isNullOrBlank()) "websocket_open" else "resume_websocket_open")
+                connectionStage.set("websocket_open")
                 val languageCodes = org.json.JSONArray().apply {
                     GeminiLanguagePolicy.codesFor(language).forEach { put(it) }
                 }
@@ -144,8 +128,6 @@ class GeminiLiveTranscriber(
                 if (languageCodes.length() > 0) {
                     transcriptionConfig.put("languageCodes", languageCodes)
                 }
-                val resumptionConfig = JSONObject()
-                if (!handle.isNullOrBlank()) resumptionConfig.put("handle", handle)
                 val setupBody = JSONObject()
                     .put("model", MODEL)
                     .put(
@@ -153,7 +135,6 @@ class GeminiLiveTranscriber(
                         JSONObject().put("responseModalities", org.json.JSONArray().put("TEXT"))
                     )
                     .put("inputAudioTranscription", transcriptionConfig)
-                    .put("sessionResumption", resumptionConfig)
                 val setup = JSONObject().put("setup", setupBody)
                 if (!webSocket.send(setup.toString())) {
                     connectionStage.set("setup_send_failed")
@@ -179,10 +160,11 @@ class GeminiLiveTranscriber(
                     " HTTP " + it.code + (if (it.message.isNotBlank()) " " + it.message else "") +
                         (try { it.peekBody(512).string().takeIf { body -> body.isNotBlank() }?.let { body -> " · " + body } ?: "" } catch (_: Exception) { "" })
                 }.orEmpty()
-                failure.compareAndSet(null, (t.message ?: "Gemini Live WebSocket failed.") + httpDetail)
+                val reason = (t.message ?: "Gemini Live WebSocket failed.") + httpDetail
+                failure.compareAndSet(null, reason)
                 latch.countDown()
                 synchronized(transcriptLock) { transcriptLock.notifyAll() }
-                connected = false
+                notifyUnexpectedDisconnect(generation, reason)
             }
 
             override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
@@ -205,8 +187,10 @@ class GeminiLiveTranscriber(
                     latch.countDown()
                 }
                 if (!closed) {
-                    failure.compareAndSet(null, "Gemini Live closed unexpectedly (code " + code + "). " + reason)
+                    val detail = "Gemini Live closed unexpectedly (code " + code + "). " + reason
+                    failure.compareAndSet(null, detail)
                     synchronized(transcriptLock) { transcriptLock.notifyAll() }
+                    notifyUnexpectedDisconnect(generation, detail)
                 }
             }
         })
@@ -220,7 +204,15 @@ class GeminiLiveTranscriber(
         }
         failure.get()?.let { throw IOException(it) }
         if (!connected) throw IOException("Gemini Live did not complete session setup.")
-        connectionStage.set(if (handle.isNullOrBlank()) "setup_complete" else "session_resumed")
+        connectionStage.set("setup_complete")
+    }
+
+    private fun notifyUnexpectedDisconnect(generation: Int, reason: String) {
+        if (generation != socketGeneration || closed) return
+        connected = false
+        if (disconnectNotifiedGeneration == generation) return
+        disconnectNotifiedGeneration = generation
+        onDisconnected(reason)
     }
 
     private fun handleServerMessage(text: String, generation: Int) {
@@ -232,18 +224,6 @@ class GeminiLiveTranscriber(
                 connected = true
                 setupLatch.countDown()
                 return
-            }
-
-            val resumptionUpdate = root.optJSONObject("sessionResumptionUpdate")
-                ?: root.optJSONObject("session_resumption_update")
-            if (resumptionUpdate != null) {
-                val resumable = resumptionUpdate.optBoolean("resumable", false)
-                val newHandle = resumptionUpdate.optString("newHandle").orEmpty()
-                    .ifBlank { resumptionUpdate.optString("new_handle").orEmpty() }
-                if (resumable && newHandle.isNotBlank()) {
-                    sessionResumptionHandle = newHandle
-                    connectionStage.set("resumption_handle_updated")
-                }
             }
 
             val goAway = root.optJSONObject("goAway") ?: root.optJSONObject("go_away")
