@@ -168,10 +168,10 @@ class GeminiLiveTranscriber(
                     failure.compareAndSet(null, GeminiLiveConnectionErrors.closedBeforeSetup(code, reason))
                     latch.countDown()
                 } else {
-                    notifyUnexpectedDisconnect(
-                        generation,
-                        "Gemini Live server is closing (code " + code + "). " + reason
-                    )
+                    val detail = "Gemini Live server is closing (code " + code + "). " + reason
+                    failure.compareAndSet(null, detail)
+                    synchronized(transcriptLock) { transcriptLock.notifyAll() }
+                    notifyUnexpectedDisconnect(generation, detail)
                 }
                 webSocket.close(code, reason)
             }
