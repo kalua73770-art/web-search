@@ -1,5 +1,6 @@
 package com.ajmat.voiceflow.speech
 
+import android.os.SystemClock
 import android.util.Base64
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.MediaType.Companion.toMediaType
@@ -17,7 +18,6 @@ import java.io.IOException
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
-import android.os.SystemClock
 
 /**
  * Direct phone-to-Gemini streaming client. The long-lived API key is never
@@ -25,7 +25,8 @@ import android.os.SystemClock
  */
 class GeminiLiveTranscriber(
     private val language: String,
-    private val onPartialTranscript: (String) -> Unit = {}
+    private val onPartialTranscript: (String) -> Unit = {},
+    private val onGoAway: () -> Unit = {}
 ) {
     companion object {
         const val MODEL = "models/gemini-3.5-transcribe-live"
@@ -42,10 +43,11 @@ class GeminiLiveTranscriber(
             .connectTimeout(15, TimeUnit.SECONDS)
             .readTimeout(0, TimeUnit.MILLISECONDS)
             .writeTimeout(20, TimeUnit.SECONDS)
+            .pingInterval(25, TimeUnit.SECONDS)
             .build()
     }
 
-    private val setupLatch = CountDownLatch(1)
+    @Volatile private var setupLatch = CountDownLatch(1)
     private val failure = AtomicReference<String?>(null)
     private val connectionStage = AtomicReference("not_started")
     private val transcriptLock = java.lang.Object()
@@ -58,14 +60,18 @@ class GeminiLiveTranscriber(
     @Volatile private var socket: WebSocket? = null
     @Volatile private var connected = false
     @Volatile private var closed = false
+    @Volatile private var authToken: String? = null
+    @Volatile private var sessionResumptionHandle: String? = null
+    @Volatile private var socketGeneration = 0
+    @Volatile private var goAwayNotified = false
 
     val isConnected: Boolean
         get() = connected && !closed && socket != null
 
-    /**
-     * Starts a fresh dictation turn on the existing Live socket.
-     * Gemini's audioStreamEnd flushes the previous turn; the socket remains reusable.
-     */
+    val canResume: Boolean
+        get() = !sessionResumptionHandle.isNullOrBlank() && !closed
+
+    /** Starts a fresh dictation turn on the existing Live socket. */
     @Synchronized
     fun beginNewTurn() {
         if (!isConnected) throw IOException("Gemini Live connection is not ready; reconnect and try again.")
@@ -83,20 +89,54 @@ class GeminiLiveTranscriber(
     @Throws(IOException::class)
     fun connect() {
         connectionStage.set("requesting_ephemeral_token")
+        failure.set(null)
         val token = requestEphemeralToken()
+        authToken = token
         connectionStage.set("opening_websocket")
-        // Match Google's SDK: constrained Live endpoint + access_token query value.
-        // The slash in auth_tokens/<id> is intentionally preserved.
+        openSocket(token, handle = null)
+    }
+
+    /**
+     * Proactively resumes the same Gemini conversation after GoAway.
+     * The ephemeral token authorizes resumption; no new token is consumed.
+     */
+    @Synchronized
+    @Throws(IOException::class)
+    fun resumeSession() {
+        if (closed) throw IOException("Gemini Live session was closed.")
+        val token = authToken ?: throw IOException("Gemini Live resume token is unavailable.")
+        val handle = sessionResumptionHandle
+            ?: throw IOException("Gemini has not provided a resumable session handle.")
+        failure.set(null)
+        connected = false
+        goAwayNotified = false
+        connectionStage.set("resuming_session")
+        openSocket(token, handle)
+    }
+
+    @Throws(IOException::class)
+    private fun openSocket(token: String, handle: String?) {
+        val generation: Int
+        val previousSocket: WebSocket?
+        synchronized(this) {
+            socketGeneration += 1
+            generation = socketGeneration
+            previousSocket = socket
+            connected = false
+            setupLatch = CountDownLatch(1)
+        }
+
+        val latch = setupLatch
         val url = ("https://generativelanguage.googleapis.com/" + WS_PATH)
             .toHttpUrl()
             .newBuilder()
             .encodedQuery("access_token=$token")
             .build()
-
         val request = Request.Builder().url(url).build()
-        socket = liveHttp.newWebSocket(request, object : WebSocketListener() {
+        val newSocket = liveHttp.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
-                connectionStage.set("websocket_open")
+                if (generation != socketGeneration) return
+                connectionStage.set(if (handle.isNullOrBlank()) "websocket_open" else "resume_websocket_open")
                 val languageCodes = org.json.JSONArray().apply {
                     GeminiLanguagePolicy.codesFor(language).forEach { put(it) }
                 }
@@ -104,63 +144,65 @@ class GeminiLiveTranscriber(
                 if (languageCodes.length() > 0) {
                     transcriptionConfig.put("languageCodes", languageCodes)
                 }
-                val setup = JSONObject().put(
-                    "setup",
-                    JSONObject()
-                        .put("model", MODEL)
-                        .put(
-                            "generationConfig",
-                            JSONObject().put("responseModalities", org.json.JSONArray().put("TEXT"))
-                        )
-                        .put("inputAudioTranscription", transcriptionConfig)
-                )
+                val resumptionConfig = JSONObject()
+                if (!handle.isNullOrBlank()) resumptionConfig.put("handle", handle)
+                val setupBody = JSONObject()
+                    .put("model", MODEL)
+                    .put(
+                        "generationConfig",
+                        JSONObject().put("responseModalities", org.json.JSONArray().put("TEXT"))
+                    )
+                    .put("inputAudioTranscription", transcriptionConfig)
+                    .put("sessionResumption", resumptionConfig)
+                val setup = JSONObject().put("setup", setupBody)
                 if (!webSocket.send(setup.toString())) {
                     connectionStage.set("setup_send_failed")
                     failure.compareAndSet(null, "Could not send Gemini Live setup.")
-                    setupLatch.countDown()
+                    latch.countDown()
                 } else {
                     connectionStage.set("waiting_for_setup_complete")
                 }
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
-                handleServerMessage(text)
+                if (generation == socketGeneration) handleServerMessage(text, generation)
             }
 
             override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
-                // Gemini's WebSocket transport may deliver JSON as a binary frame.
-                handleServerMessage(bytes.utf8())
+                if (generation == socketGeneration) handleServerMessage(bytes.utf8(), generation)
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                if (generation != socketGeneration) return
                 connectionStage.set("websocket_failure")
                 val httpDetail = response?.let {
                     " HTTP " + it.code + (if (it.message.isNotBlank()) " " + it.message else "") +
                         (try { it.peekBody(512).string().takeIf { body -> body.isNotBlank() }?.let { body -> " · " + body } ?: "" } catch (_: Exception) { "" })
                 }.orEmpty()
                 failure.compareAndSet(null, (t.message ?: "Gemini Live WebSocket failed.") + httpDetail)
-                setupLatch.countDown()
+                latch.countDown()
                 synchronized(transcriptLock) { transcriptLock.notifyAll() }
                 connected = false
             }
 
             override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                if (generation != socketGeneration) return
                 if (!connected) {
                     connectionStage.set("websocket_closing_before_setup")
                     failure.compareAndSet(null, GeminiLiveConnectionErrors.closedBeforeSetup(code, reason))
-                    setupLatch.countDown()
+                    latch.countDown()
                 }
                 webSocket.close(code, reason)
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                if (generation != socketGeneration) return
                 val wasConnected = connected
                 connected = false
                 if (!wasConnected) {
                     connectionStage.set("websocket_closed_before_setup")
                     failure.compareAndSet(null, GeminiLiveConnectionErrors.closedBeforeSetup(code, reason))
-                    // A close before setupComplete is a completed failure, not a setup timeout.
-                    setupLatch.countDown()
+                    latch.countDown()
                 }
                 if (!closed) {
                     failure.compareAndSet(null, "Gemini Live closed unexpectedly (code " + code + "). " + reason)
@@ -168,25 +210,49 @@ class GeminiLiveTranscriber(
                 }
             }
         })
+        socket = newSocket
+        try { previousSocket?.cancel() } catch (_: Exception) { }
 
-        if (!setupLatch.await(20, TimeUnit.SECONDS)) {
+        if (!latch.await(20, TimeUnit.SECONDS)) {
             val lastStage = connectionStage.get()
-            cancel()
+            if (generation == socketGeneration) cancel()
             throw IOException(GeminiLiveConnectionErrors.setupTimeout(lastStage))
         }
         failure.get()?.let { throw IOException(it) }
         if (!connected) throw IOException("Gemini Live did not complete session setup.")
+        connectionStage.set(if (handle.isNullOrBlank()) "setup_complete" else "session_resumed")
     }
 
-    private fun handleServerMessage(text: String) {
+    private fun handleServerMessage(text: String, generation: Int) {
         try {
             val root = JSONObject(text)
             if (root.has("setupComplete") || root.has("setup_complete")) {
+                if (generation != socketGeneration) return
                 connectionStage.set("setup_complete")
                 connected = true
                 setupLatch.countDown()
                 return
             }
+
+            val resumptionUpdate = root.optJSONObject("sessionResumptionUpdate")
+                ?: root.optJSONObject("session_resumption_update")
+            if (resumptionUpdate != null) {
+                val resumable = resumptionUpdate.optBoolean("resumable", false)
+                val newHandle = resumptionUpdate.optString("newHandle").orEmpty()
+                    .ifBlank { resumptionUpdate.optString("new_handle").orEmpty() }
+                if (resumable && newHandle.isNotBlank()) {
+                    sessionResumptionHandle = newHandle
+                    connectionStage.set("resumption_handle_updated")
+                }
+            }
+
+            val goAway = root.optJSONObject("goAway") ?: root.optJSONObject("go_away")
+            if (goAway != null && !goAwayNotified) {
+                goAwayNotified = true
+                connectionStage.set("go_away_received")
+                onGoAway()
+            }
+
             val serverContent = root.optJSONObject("serverContent")
                 ?: root.optJSONObject("server_content")
             if (serverContent != null) {
@@ -256,12 +322,45 @@ class GeminiLiveTranscriber(
         }
     }
 
+    /** Ends an empty/silent turn without waiting for an impossible transcript. */
+    @Synchronized
+    @Throws(IOException::class)
+    fun finishEmptyTurn() {
+        val activeSocket = socket ?: throw IOException("Gemini Live session is not connected.")
+        if (!isConnected) throw IOException("Gemini Live session is not ready.")
+        synchronized(transcriptLock) {
+            finalTranscript = ""
+            interimTranscript = ""
+            finalTranscriptFinished = false
+            turnCompleteReceived = false
+            lastFinalTranscriptAtMs = 0L
+            lastAudioEndAtMs = SystemClock.elapsedRealtime()
+        }
+        val endMessage = JSONObject().put(
+            "realtimeInput",
+            JSONObject().put("audioStreamEnd", true)
+        )
+        if (!activeSocket.send(endMessage.toString())) {
+            throw IOException("Could not finish the empty Gemini audio stream.")
+        }
+        synchronized(transcriptLock) {
+            val deadline = SystemClock.elapsedRealtime() + 450L
+            while (!turnCompleteReceived && failure.get() == null) {
+                val remaining = deadline - SystemClock.elapsedRealtime()
+                if (remaining <= 0L) break
+                transcriptLock.wait(minOf(remaining, 150L))
+            }
+        }
+        failure.get()?.let { throw IOException(it) }
+        connectionStage.set("ready_for_next_turn")
+    }
+
     @Throws(IOException::class)
     fun finish(keepSessionOpen: Boolean = false): String {
         val activeSocket = socket ?: throw IOException("Gemini Live session is not connected.")
         failure.get()?.let { throw IOException(it) }
-        // Discard completion signals that may have arrived while audio was still
-        // streaming. They cannot prove that Gemini has flushed the final audio tail.
+        // Completion markers sent while audio is still streaming are stale. Keep
+        // the latest text but require a fresh post-end quiet window before insert.
         val audioEndAtMs = SystemClock.elapsedRealtime()
         synchronized(transcriptLock) {
             finalTranscriptFinished = false
@@ -287,11 +386,6 @@ class GeminiLiveTranscriber(
         return result
     }
 
-    /**
-     * Waits for Gemini's final input transcription instead of inserting the
-     * first partial result. Transcription and turn-complete messages can arrive
-     * independently, so completion is confirmed with a quiet-window debounce.
-     */
     @Throws(IOException::class)
     private fun awaitFinalTranscript(): String {
         val timeoutMs = 25_000L
@@ -308,7 +402,7 @@ class GeminiLiveTranscriber(
                         finalFinished = finalTranscriptFinished,
                         turnComplete = turnCompleteReceived,
                         quietForMs = quietFor,
-                        timeSinceAudioEndMs = now - (lastAudioEndAtMs)
+                        timeSinceAudioEndMs = now - lastAudioEndAtMs
                     )
                 ) {
                     return finalText
@@ -324,7 +418,6 @@ class GeminiLiveTranscriber(
                         }
                     )
                 }
-
                 val requiredQuiet = GeminiTranscriptCompletionPolicy.requiredQuietMs(
                     finalFinished = finalTranscriptFinished,
                     turnComplete = turnCompleteReceived
@@ -342,15 +435,21 @@ class GeminiLiveTranscriber(
     fun cancel() {
         closed = true
         connected = false
+        socketGeneration += 1
         try { socket?.cancel() } catch (_: Exception) { }
         socket = null
+        authToken = null
+        sessionResumptionHandle = null
     }
 
     private fun close() {
         closed = true
         connected = false
+        socketGeneration += 1
         try { socket?.close(1000, "dictation finished") } catch (_: Exception) { }
         socket = null
+        authToken = null
+        sessionResumptionHandle = null
     }
 
     @Throws(IOException::class)
@@ -395,7 +494,6 @@ class GeminiLiveTranscriber(
             "en", "english" -> "en"
             else -> "auto"
         }
-
 }
 
 object GeminiWavTranscriber {
