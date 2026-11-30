@@ -340,6 +340,10 @@ class VoiceFlowOverlayService : Service() {
                     if (attempt != connectionGeneration) return@post
                     connectionConnecting = false
                     if (serviceStopping) return@post
+                    if (!connectedSession.isConnected) {
+                        handleUnexpectedDisconnect(connectedSession, "Socket closed immediately after setup.")
+                        return@post
+                    }
                     reconnectAttempt = 0
                     rotateAfterCurrentTurn = false
                     VoiceFlowLog.info(this, "Gemini Live warm connection ready for tap-to-talk.")
@@ -695,9 +699,13 @@ class VoiceFlowOverlayService : Service() {
                 mainHandler.post {
                     if (attempt != connectionGeneration) return@post
                     connectionConnecting = false
+                    if (serviceStopping) return@post
+                    if (!connectedReplacement.isConnected) {
+                        handleUnexpectedDisconnect(connectedReplacement, "Socket closed immediately after rotation.")
+                        return@post
+                    }
                     rotateAfterCurrentTurn = false
                     reconnectAttempt = 0
-                    if (serviceStopping) return@post
                     VoiceFlowLog.info(this, "Gemini Live connection rotated successfully.")
                     if (pendingStartRequested) {
                         pendingStartRequested = false
