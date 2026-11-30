@@ -315,7 +315,10 @@ class VoiceFlowOverlayService : Service() {
             try {
                 val connectedSession = createLiveTranscriber(language)
                 newSession = connectedSession
+                val connectStartedAtMs = SystemClock.elapsedRealtime()
                 connectedSession.connect()
+                VoiceFlowLog.info(this, "Gemini Live connection setup completed in " +
+                    (SystemClock.elapsedRealtime() - connectStartedAtMs) + "ms.")
                 if (serviceStopping || attempt != connectionGeneration) {
                     connectedSession.cancel()
                     return@execute
@@ -617,7 +620,7 @@ class VoiceFlowOverlayService : Service() {
     }
 
     private fun handleUnexpectedDisconnect(session: GeminiLiveTranscriber, reason: String) {
-        if (serviceStopping || transcriber !== session) return
+        if (serviceStopping || connectionConnecting || transcriber !== session) return
         VoiceFlowLog.warn(this, "Gemini Live socket disconnected: " + reason)
         if (recording || processing) {
             rotateAfterCurrentTurn = true
@@ -635,9 +638,9 @@ class VoiceFlowOverlayService : Service() {
     }
 
     private fun handleGoAway(session: GeminiLiveTranscriber) {
-        if (serviceStopping || transcriber !== session) return
+        if (serviceStopping || connectionConnecting || transcriber !== session) return
         VoiceFlowLog.info(this, "Gemini Live sent GoAway; preparing a fresh Live connection.")
-        if (recording || processing || connectionConnecting) {
+        if (recording || processing) {
             rotateAfterCurrentTurn = true
         } else {
             rotateLiveSession(session)
@@ -668,7 +671,10 @@ class VoiceFlowOverlayService : Service() {
             try {
                 val connectedReplacement = createLiveTranscriber(language)
                 replacement = connectedReplacement
+                val connectStartedAtMs = SystemClock.elapsedRealtime()
                 connectedReplacement.connect()
+                VoiceFlowLog.info(this, "Gemini Live rotation setup completed in " +
+                    (SystemClock.elapsedRealtime() - connectStartedAtMs) + "ms.")
                 if (serviceStopping || attempt != connectionGeneration) {
                     connectedReplacement.cancel()
                     return@execute
