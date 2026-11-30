@@ -1,5 +1,5 @@
 const MODEL = "models/gemini-3.5-transcribe-live";
-const GEMINI_TOKEN_URL = "https://generativelanguage.googleapis.com/v1alpha/auth_tokens";
+const GEMINI_TOKEN_URL = "https://generativelanguage.googleapis.com/v1beta/auth_tokens";
 const RATE_WINDOW_MS = 60_000;
 const RATE_LIMIT = 30;
 const requestsByIp = new Map();
