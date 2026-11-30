@@ -1,0 +1,36 @@
+package com.ajmat.voiceflow.overlay
+
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class VoiceFlowServiceStartPolicyTest {
+    @Test
+    fun stickyRestartDoesNotShowOverlayWhenVoiceFlowWasTurnedOff() {
+        assertFalse(
+            VoiceFlowServiceStartPolicy.shouldStart(
+                action = null,
+                stopAction = "com.ajmat.voiceflow.action.STOP_OVERLAY",
+                overlayEnabled = false
+            )
+        )
+    }
+
+    @Test
+    fun stopActionNeverStartsOrReattachesOverlay() {
+        assertFalse(
+            VoiceFlowServiceStartPolicy.shouldStart(
+                action = "com.ajmat.voiceflow.action.STOP_OVERLAY",
+                stopAction = "com.ajmat.voiceflow.action.STOP_OVERLAY",
+                overlayEnabled = true
+            )
+        )
+    }
+
+    @Test
+    fun explicitStartAndReconnectAreAllowedOnlyWhenEnabled() {
+        assertTrue(VoiceFlowServiceStartPolicy.shouldStart(null, "STOP", true))
+        assertTrue(VoiceFlowServiceStartPolicy.shouldStart("RECONNECT", "STOP", true))
+        assertFalse(VoiceFlowServiceStartPolicy.shouldStart("RECONNECT", "STOP", false))
+    }
+}
