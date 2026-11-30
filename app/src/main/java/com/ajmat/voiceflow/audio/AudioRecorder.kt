@@ -28,6 +28,11 @@ class AudioRecorder(
     private var output: RandomAccessFile? = null
     @Volatile private var dataBytes = 0L
     @Volatile private var captureError: Throwable? = null
+    @Volatile private var speechLikeChunks = 0
+    @Volatile var liveStreamFailed: Boolean = false
+        private set
+    val hasSpeechLikeAudio: Boolean
+        get() = AudioPresencePolicy.hasSpeechLikeAudio(speechLikeChunks)
     private var recordingStartedAt = 0L
 
     private fun createAudioRecord(bufferSize: Int): Pair<AudioRecord, Int> {
@@ -80,6 +85,8 @@ class AudioRecorder(
         output = wav
         dataBytes = 0L
         captureError = null
+        speechLikeChunks = 0
+        liveStreamFailed = false
         recordingStartedAt = System.currentTimeMillis()
         recorder.startRecording()
         check(recorder.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
@@ -104,9 +111,23 @@ class AudioRecorder(
                         }
                         wav.write(bytes, 0, index)
                         dataBytes += index
-                        onPcmChunk?.invoke(if (index == bytes.size) bytes.copyOf() else bytes.copyOf(index))
+                        val metrics = AudioPresencePolicy.measure(samples, count)
+                        if (AudioPresencePolicy.isSpeechLike(metrics.rms, metrics.peak)) {
+                            speechLikeChunks += 1
+                        }
+                        // Keep writing the local WAV even if the live socket stalls. The
+                        // completed file is the recovery source for a fresh Live session.
+                        if (onPcmChunk != null && !liveStreamFailed) {
+                            try {
+                                onPcmChunk.invoke(if (index == bytes.size) bytes.copyOf() else bytes.copyOf(index))
+                            } catch (error: Exception) {
+                                liveStreamFailed = true
+                                VoiceFlowLog.warn(context, "Gemini audio uplink stalled; continuing local audio backup.")
+                            }
+                        }
                     } else if (count == AudioRecord.ERROR_DEAD_OBJECT ||
                         count == AudioRecord.ERROR_INVALID_OPERATION || count == AudioRecord.ERROR_BAD_VALUE) {
+                        if (!recording) break
                         throw IllegalStateException("Microphone read failed with AudioRecord code " + count + ".")
                     }
                 }
@@ -135,13 +156,6 @@ class AudioRecorder(
         val file = outputFile ?: throw IllegalStateException("Audio file is unavailable.")
         val bytes = dataBytes
         val durationMs = System.currentTimeMillis() - recordingStartedAt
-        if (bytes < 3_200L) {
-            wav.close()
-            file.delete()
-            output = null
-            outputFile = null
-            throw IllegalStateException("No usable microphone audio was captured (" + bytes + " bytes). Check microphone access and try again.")
-        }
         wav.seek(0)
         writeAscii(wav, "RIFF")
         writeIntLe(wav, (bytes + 36L).coerceAtMost(Int.MAX_VALUE.toLong()).toInt())
@@ -159,7 +173,9 @@ class AudioRecorder(
         wav.close()
         output = null
         outputFile = null
-        VoiceFlowLog.info(context, "Recording stopped; durationMs=" + durationMs + ", pcmBytes=" + bytes + ".")
+        VoiceFlowLog.info(context, "Recording stopped; durationMs=" + durationMs +
+            ", pcmBytes=" + bytes + ", speechLikeChunks=" + speechLikeChunks +
+            ", liveStreamFailed=" + liveStreamFailed + ".")
         captureError?.let {
             file.delete()
             VoiceFlowLog.error(context, "Microphone / live audio stream failed.", it)
