@@ -86,7 +86,7 @@ class VoiceFlowOverlayService : Service() {
     private val idleCloseRunnable = Runnable {
         if (serviceStopping || !keepConnectionWarm()) return@Runnable
         if (recording || processing) {
-            scheduleIdleClose()
+            mainHandler.postDelayed(idleCloseRunnable, 1_000L)
             return@Runnable
         }
         val idleForMs = if (lastUserActivityAtMs == 0L) GeminiConnectionIdlePolicy.IDLE_TIMEOUT_MS
@@ -469,7 +469,8 @@ class VoiceFlowOverlayService : Service() {
                         renderState("READY")
                         Toast.makeText(this, "No speech detected.", Toast.LENGTH_SHORT).show()
                         when {
-                            shouldRotateAfterEmpty && activeSession != null -> rotateLiveSession(activeSession)
+                            shouldRotateAfterEmpty && activeSession != null && transcriber === activeSession ->
+                                rotateLiveSession(activeSession)
                             keepOpen && transcriber?.isConnected != true -> warmConnection()
                             keepOpen -> scheduleIdleClose()
                         }
