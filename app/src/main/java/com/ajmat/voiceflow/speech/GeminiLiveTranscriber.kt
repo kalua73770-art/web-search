@@ -61,17 +61,12 @@ class GeminiLiveTranscriber(
     @Volatile private var socket: WebSocket? = null
     @Volatile private var connected = false
     @Volatile private var closed = false
-    @Volatile private var authToken: String? = null
-    @Volatile private var sessionResumptionHandle: String? = null
     @Volatile private var socketGeneration = 0
     @Volatile private var disconnectNotifiedGeneration = -1
     @Volatile private var goAwayNotified = false
 
     val isConnected: Boolean
         get() = connected && !closed && socket != null
-
-    val canResume: Boolean
-        get() = !sessionResumptionHandle.isNullOrBlank() && !closed
 
     /** Starts a fresh dictation turn on the existing Live socket. */
     @Synchronized
@@ -93,7 +88,6 @@ class GeminiLiveTranscriber(
         connectionStage.set("requesting_ephemeral_token")
         failure.set(null)
         val token = requestEphemeralToken()
-        authToken = token
         connectionStage.set("opening_websocket")
         openSocket(token)
     }
@@ -443,8 +437,6 @@ class GeminiLiveTranscriber(
         socketGeneration += 1
         try { socket?.cancel() } catch (_: Exception) { }
         socket = null
-        authToken = null
-        sessionResumptionHandle = null
     }
 
     private fun close() {
@@ -453,8 +445,6 @@ class GeminiLiveTranscriber(
         socketGeneration += 1
         try { socket?.close(1000, "dictation finished") } catch (_: Exception) { }
         socket = null
-        authToken = null
-        sessionResumptionHandle = null
     }
 
     @Throws(IOException::class)
