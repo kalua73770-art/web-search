@@ -8,6 +8,8 @@ object VoiceFlowServiceStartPolicy {
     fun shouldStart(action: String?, stopAction: String, overlayEnabled: Boolean): Boolean =
         overlayEnabled && action != stopAction
 
+    fun shouldKeepRunningAfterTaskRemoved(overlayEnabled: Boolean): Boolean = overlayEnabled
+
     fun shouldClearOverlayEnabledAfterExit(
         exitReason: Int,
         userRequestedStopReason: Int,

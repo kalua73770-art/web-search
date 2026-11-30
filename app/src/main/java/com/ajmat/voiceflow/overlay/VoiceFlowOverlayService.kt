@@ -587,17 +587,19 @@ class VoiceFlowOverlayService : Service() {
 
     private fun renderState(state: String) {
         val button = overlayButton ?: return
-        val (symbol, description, color) = when (state) {
-            "CONNECT" -> Triple("…", "Connecting to Gemini Live", 0xFFB7791F.toInt())
-            "HEARING" -> Triple("■", "Listening. Tap to finish dictation.", 0xFFB83232.toInt())
-            "FINAL" -> Triple("…", "Preparing transcript", 0xFFB7791F.toInt())
-            "DONE" -> Triple("✓", "Transcript inserted", 0xFF25845A.toInt())
-            "ERROR" -> Triple("!", "Connection or transcription error. Tap to retry.", 0xFFB83232.toInt())
-            else -> Triple("🎙", "Start VoiceFlow dictation", 0xFF263FBD.toInt())
+        val connected = transcriber?.isConnected == true
+        val (symbol, description) = when (state) {
+            "CONNECT" -> "…" to "Connecting to Gemini Live"
+            "HEARING" -> "■" to "Listening. Tap to finish dictation."
+            "FINAL" -> "…" to "Preparing transcript"
+            "DONE" -> "✓" to "Transcript inserted"
+            "ERROR" -> "!" to "Connection or transcription error. Tap to retry."
+            else -> "🎙" to if (connected) "Gemini Live connected. Start VoiceFlow dictation"
+                else "Gemini Live disconnected. Tap to reconnect and dictate"
         }
         button.text = symbol
         button.contentDescription = description
-        button.background = circleBackground(color)
+        button.background = circleBackground(VoiceFlowIndicatorPolicy.colorFor(state, connected))
         button.isEnabled = state != "FINAL"
     }
 
@@ -829,10 +831,14 @@ class VoiceFlowOverlayService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onTaskRemoved(rootIntent: Intent?) {
-        VoiceFlowLog.info(this, "App task removed; stopping VoiceFlow overlay and microphone service.")
-        getSharedPreferences("voiceflow", Context.MODE_PRIVATE)
-            .edit().putBoolean("overlay_enabled", false).apply()
-        stopEverything()
+        val enabled = getSharedPreferences("voiceflow", Context.MODE_PRIVATE)
+            .getBoolean("overlay_enabled", false)
+        if (VoiceFlowServiceStartPolicy.shouldKeepRunningAfterTaskRemoved(enabled)) {
+            VoiceFlowLog.info(this, "App task removed; keeping the foreground VoiceFlow service and Gemini connection active.")
+        } else {
+            VoiceFlowLog.info(this, "App task removed while VoiceFlow was already OFF.")
+            stopEverything()
+        }
         super.onTaskRemoved(rootIntent)
     }
 
