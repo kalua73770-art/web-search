@@ -614,53 +614,113 @@ class VoiceFlowOverlayService : Service() {
         }
     }
 
-    private fun handleGoAway(session: GeminiLiveTranscriber) {
+    private fun handleUnexpectedDisconnect(session: GeminiLiveTranscriber, reason: String) {
         if (serviceStopping || transcriber !== session) return
-        VoiceFlowLog.info(this, "Gemini Live sent GoAway; preparing session resumption.")
-        if (recording || processing || connectionConnecting) {
-            resumeAfterCurrentTurn = true
+        VoiceFlowLog.warn(this, "Gemini Live socket disconnected: " + reason)
+        if (recording || processing) {
+            rotateAfterCurrentTurn = true
+            return
+        }
+
+        transcriber = null
+        session.cancel()
+        if (shouldMaintainLiveConnection()) {
+            scheduleReconnect(0L)
         } else {
-            resumeLiveSession(session)
+            cancelReconnect()
+            renderState("READY")
         }
     }
 
-    private fun resumeLiveSession(session: GeminiLiveTranscriber) {
-        if (serviceStopping || transcriber !== session || connectionConnecting) return
+    private fun handleGoAway(session: GeminiLiveTranscriber) {
+        if (serviceStopping || transcriber !== session) return
+        VoiceFlowLog.info(this, "Gemini Live sent GoAway; preparing a fresh Live connection.")
+        if (recording || processing || connectionConnecting) {
+            rotateAfterCurrentTurn = true
+        } else {
+            rotateLiveSession(session)
+        }
+    }
+
+    /**
+     * A dictation session has no conversational context to preserve between
+     * turns. Rotate with a fresh one-use token instead of reusing that token
+     * with sessionResumption, which is unreliable for ephemeral credentials.
+     */
+    private fun rotateLiveSession(previousSession: GeminiLiveTranscriber) {
+        if (serviceStopping || transcriber !== previousSession || connectionConnecting) return
         if (recording || processing) {
-            resumeAfterCurrentTurn = true
+            rotateAfterCurrentTurn = true
             return
         }
         cancelIdleClose()
+        cancelReconnect()
         connectionConnecting = true
-        renderState("CONNECT")
+        val attempt = ++connectionGeneration
+        val language = getSharedPreferences("voiceflow", Context.MODE_PRIVATE)
+            .getString("language", "auto") ?: "auto"
+        VoiceFlowLog.info(this, "Opening a fresh Gemini Live session before the current socket expires.")
+
         worker.execute {
+            var replacement: GeminiLiveTranscriber? = null
             try {
-                session.resumeSession()
+                replacement = createLiveTranscriber(language)
+                replacement.connect()
+                if (serviceStopping || attempt != connectionGeneration) {
+                    replacement.cancel()
+                    return@execute
+                }
+                transcriber = replacement
+                previousSession.cancel()
                 mainHandler.post {
-                    if (serviceStopping || transcriber !== session) return@post
+                    if (attempt != connectionGeneration) return@post
                     connectionConnecting = false
-                    resumeAfterCurrentTurn = false
-                    VoiceFlowLog.info(this, "Gemini Live session resumed without a new token.")
+                    rotateAfterCurrentTurn = false
+                    reconnectAttempt = 0
+                    if (serviceStopping) return@post
+                    VoiceFlowLog.info(this, "Gemini Live connection rotated successfully.")
                     if (pendingStartRequested) {
                         pendingStartRequested = false
-                        beginRecordingWithSession(session)
+                        beginRecordingWithSession(replacement)
                     } else {
                         renderState("READY")
                         scheduleIdleClose()
                     }
                 }
-            } catch (resumeError: Exception) {
-                session.cancel()
+            } catch (error: Exception) {
+                replacement?.cancel()
                 mainHandler.post {
-                    if (serviceStopping || transcriber !== session) return@post
-                    VoiceFlowLog.warn(this, "Gemini Live session could not resume; opening a fresh session.")
-                    transcriber = null
+                    if (attempt != connectionGeneration) return@post
                     connectionConnecting = false
-                    resumeAfterCurrentTurn = false
-                    warmConnection()
+                    if (transcriber === previousSession) transcriber = null
+                    previousSession.cancel()
+                    rotateAfterCurrentTurn = false
+                    if (!serviceStopping) {
+                        VoiceFlowLog.error(this, "Gemini Live rotation failed; automatic reconnect scheduled.", error)
+                        scheduleReconnect()
+                    }
                 }
             }
         }
+    }
+
+    private fun shouldMaintainLiveConnection(): Boolean {
+        if (lastUserActivityAtMs == 0L) lastUserActivityAtMs = SystemClock.elapsedRealtime()
+        val idleForMs = (SystemClock.elapsedRealtime() - lastUserActivityAtMs).coerceAtLeast(0L)
+        return GeminiConnectionRecoveryPolicy.shouldReconnect(keepConnectionWarm(), idleForMs)
+    }
+
+    private fun cancelReconnect() {
+        mainHandler.removeCallbacks(reconnectRunnable)
+    }
+
+    private fun scheduleReconnect(delayMs: Long? = null) {
+        cancelReconnect()
+        if (!shouldMaintainLiveConnection()) return
+        val delay = delayMs ?: GeminiConnectionRecoveryPolicy.retryDelayMs(reconnectAttempt)
+        if (delayMs == null) reconnectAttempt = (reconnectAttempt + 1).coerceAtMost(5)
+        VoiceFlowLog.info(this, "Scheduling Gemini Live reconnect in " + delay + "ms.")
+        mainHandler.postDelayed(reconnectRunnable, delay)
     }
 
     private fun closeLiveSession() {
