@@ -67,6 +67,18 @@ class VoiceFlowOverlayService : Service() {
     @Volatile private var connectionGeneration = 0
     @Volatile private var pendingStartRequested = false
     @Volatile private var serviceStopping = false
+    @Volatile private var resumeAfterCurrentTurn = false
+
+    private val idleCloseRunnable = Runnable {
+        if (serviceStopping || !keepConnectionWarm()) return@Runnable
+        if (recording || processing || connectionConnecting) {
+            scheduleIdleClose()
+        } else {
+            VoiceFlowLog.info(this, "Closing Gemini Live after ten minutes without dictation.")
+            closeLiveSession()
+            renderState("READY")
+        }
+    }
 
     override fun onCreate() {
         super.onCreate()
@@ -227,6 +239,7 @@ class VoiceFlowOverlayService : Service() {
             return
         }
 
+        cancelIdleClose()
         val readySession = transcriber
         if (readySession?.isConnected == true) {
             beginRecordingWithSession(readySession)
@@ -245,6 +258,7 @@ class VoiceFlowOverlayService : Service() {
         if (serviceStopping || connectionConnecting) return
         val existing = transcriber
         if (existing?.isConnected == true) {
+            scheduleIdleClose()
             if (pendingStartRequested) {
                 pendingStartRequested = false
                 beginRecordingWithSession(existing)
@@ -264,11 +278,18 @@ class VoiceFlowOverlayService : Service() {
         worker.execute {
             var failedSession: GeminiLiveTranscriber? = null
             try {
-                val session = GeminiLiveTranscriber(language) {
-                    mainHandler.post {
-                        if (recording) renderState("HEARING")
+                lateinit var session: GeminiLiveTranscriber
+                session = GeminiLiveTranscriber(
+                    language = language,
+                    onPartialTranscript = {
+                        mainHandler.post {
+                            if (recording) renderState("HEARING")
+                        }
+                    },
+                    onGoAway = {
+                        mainHandler.post { handleGoAway(session) }
                     }
-                }
+                )
                 failedSession = session
                 session.connect()
                 if (serviceStopping || attempt != connectionGeneration) {
@@ -281,6 +302,7 @@ class VoiceFlowOverlayService : Service() {
                     connectionConnecting = false
                     if (serviceStopping) return@post
                     VoiceFlowLog.info(this, "Gemini Live warm connection ready for tap-to-talk.")
+                    scheduleIdleClose()
                     if (pendingStartRequested) {
                         pendingStartRequested = false
                         beginRecordingWithSession(session)
@@ -310,6 +332,7 @@ class VoiceFlowOverlayService : Service() {
 
     private fun beginRecordingWithSession(session: GeminiLiveTranscriber) {
         if (serviceStopping || recording || processing) return
+        cancelIdleClose()
         if (!session.isConnected) {
             transcriber = null
             pendingStartRequested = true
@@ -375,22 +398,86 @@ class VoiceFlowOverlayService : Service() {
 
         worker.execute {
             var audioFile: File? = null
+            var replayedFromLocalAudio = false
             try {
+                // stop() joins the capture thread. Every PCM chunk has therefore
+                // been queued before audioStreamEnd is sent on the same WebSocket.
                 audioFile = activeRecorder?.stop()
-                val rawText = activeSession?.finish(keepSessionOpen = keepOpen)
-                    ?: throw IllegalStateException("Gemini Live session was lost.")
-                val finalText = GeminiTranscriptFormatter.format(rawText, outputMode)
-                audioFile?.delete()
                 recorder = null
-                if (!keepOpen) transcriber = null
 
+                if (activeRecorder?.hasSpeechLikeAudio != true) {
+                    try {
+                        activeSession?.finishEmptyTurn()
+                    } catch (emptyTurnError: Exception) {
+                        activeSession?.cancel()
+                        if (transcriber === activeSession) transcriber = null
+                        VoiceFlowLog.warn(this, "Empty audio turn could not be closed cleanly; connection will reconnect on demand.")
+                    }
+                    audioFile?.delete()
+                    audioFile = null
+                    mainHandler.post {
+                        processing = false
+                        if (serviceStopping) return@post
+                        VoiceFlowLog.info(this, "No speech-like microphone audio detected; skipped Gemini transcription.")
+                        renderState("READY")
+                        if (keepOpen && activeSession?.isConnected == true) scheduleIdleClose()
+                        Toast.makeText(this, "No speech detected.", Toast.LENGTH_SHORT).show()
+                    }
+                    return@execute
+                }
+
+                val sourceFile = audioFile
+                    ?: throw IllegalStateException("Local audio backup is unavailable.")
+                val rawText = if (
+                    activeRecorder.liveStreamFailed || activeSession?.isConnected != true
+                ) {
+                    activeSession?.cancel()
+                    if (transcriber === activeSession) transcriber = null
+                    replayedFromLocalAudio = true
+                    VoiceFlowLog.warn(this, "Live audio stream was interrupted; retrying from the local WAV backup.")
+                    GeminiWavTranscriber.transcribe(sourceFile, outputMode)
+                } else {
+                    try {
+                        activeSession.finish(keepSessionOpen = keepOpen)
+                    } catch (liveError: Exception) {
+                        activeSession.cancel()
+                        if (transcriber === activeSession) transcriber = null
+                        replayedFromLocalAudio = true
+                        VoiceFlowLog.warn(this, "Live transcript did not complete; retrying the saved audio in a fresh session.")
+                        GeminiWavTranscriber.transcribe(sourceFile, outputMode)
+                    }
+                }
+
+                if (rawText.isBlank()) {
+                    sourceFile.delete()
+                    audioFile = null
+                    if (transcriber === activeSession && (activeSession == null || !activeSession.isConnected)) {
+                        transcriber = null
+                    }
+                    mainHandler.post {
+                        processing = false
+                        if (serviceStopping) return@post
+                        renderState("READY")
+                        Toast.makeText(this, "No speech was recognized. Try again.", Toast.LENGTH_SHORT).show()
+                        if (keepOpen && transcriber?.isConnected != true) warmConnection()
+                        else if (keepOpen) scheduleIdleClose()
+                    }
+                    return@execute
+                }
+
+                val finalText = GeminiTranscriptFormatter.format(rawText, outputMode)
+                sourceFile.delete()
+                audioFile = null
+                if (!keepOpen || replayedFromLocalAudio) {
+                    if (transcriber === activeSession) transcriber = null
+                }
+                val shouldResume = resumeAfterCurrentTurn && keepOpen && !replayedFromLocalAudio
                 mainHandler.post {
                     processing = false
                     if (serviceStopping) return@post
                     val helper = VoiceFlowAccessibilityService.instance
                     val insertedDirectly = helper?.insertTextIntoFocusedField(finalText) == true
                     if (!ClipboardFallbackPolicy.shouldUseClipboard(insertedDirectly)) {
-                        // Successful direct insertion must never write to the clipboard.
                         renderState("DONE")
                         VoiceFlowLog.info(this, "Transcript inserted directly; clipboard was left untouched.")
                         Toast.makeText(this, "Text inserted.", Toast.LENGTH_SHORT).show()
@@ -407,6 +494,12 @@ class VoiceFlowOverlayService : Service() {
                     mainHandler.postDelayed({
                         if (!recording && !processing && overlayButton != null) renderState("READY")
                     }, 900)
+
+                    when {
+                        shouldResume && activeSession != null -> resumeLiveSession(activeSession)
+                        keepOpen && replayedFromLocalAudio -> warmConnection()
+                        keepOpen -> scheduleIdleClose()
+                    }
                 }
             } catch (error: Exception) {
                 audioFile?.delete()
@@ -423,6 +516,13 @@ class VoiceFlowOverlayService : Service() {
                             "VoiceFlow: " + (error.message ?: "Transcription failed"),
                             Toast.LENGTH_LONG
                         ).show()
+                        if (keepOpen) {
+                            mainHandler.postDelayed({
+                                if (!serviceStopping && !recording && !processing && transcriber?.isConnected != true) {
+                                    warmConnection()
+                                }
+                            }, 350)
+                        }
                     }
                 }
             }
@@ -461,12 +561,74 @@ class VoiceFlowOverlayService : Service() {
         setStroke(dp(1), 0x55FFFFFF)
     }
 
+    private fun cancelIdleClose() {
+        mainHandler.removeCallbacks(idleCloseRunnable)
+    }
+
+    private fun scheduleIdleClose() {
+        cancelIdleClose()
+        if (keepConnectionWarm() && transcriber?.isConnected == true) {
+            mainHandler.postDelayed(idleCloseRunnable, GeminiConnectionIdlePolicy.IDLE_TIMEOUT_MS)
+        }
+    }
+
+    private fun handleGoAway(session: GeminiLiveTranscriber) {
+        if (serviceStopping || transcriber !== session) return
+        VoiceFlowLog.info(this, "Gemini Live sent GoAway; preparing session resumption.")
+        if (recording || processing || connectionConnecting) {
+            resumeAfterCurrentTurn = true
+        } else {
+            resumeLiveSession(session)
+        }
+    }
+
+    private fun resumeLiveSession(session: GeminiLiveTranscriber) {
+        if (serviceStopping || transcriber !== session || connectionConnecting) return
+        if (recording || processing) {
+            resumeAfterCurrentTurn = true
+            return
+        }
+        cancelIdleClose()
+        connectionConnecting = true
+        renderState("CONNECT")
+        worker.execute {
+            try {
+                session.resumeSession()
+                mainHandler.post {
+                    if (serviceStopping || transcriber !== session) return@post
+                    connectionConnecting = false
+                    resumeAfterCurrentTurn = false
+                    VoiceFlowLog.info(this, "Gemini Live session resumed without a new token.")
+                    if (pendingStartRequested) {
+                        pendingStartRequested = false
+                        beginRecordingWithSession(session)
+                    } else {
+                        renderState("READY")
+                        scheduleIdleClose()
+                    }
+                }
+            } catch (resumeError: Exception) {
+                session.cancel()
+                mainHandler.post {
+                    if (serviceStopping || transcriber !== session) return@post
+                    VoiceFlowLog.warn(this, "Gemini Live session could not resume; opening a fresh session.")
+                    transcriber = null
+                    connectionConnecting = false
+                    resumeAfterCurrentTurn = false
+                    warmConnection()
+                }
+            }
+        }
+    }
+
     private fun closeLiveSession() {
+        cancelIdleClose()
         connectionGeneration += 1
         try { transcriber?.cancel() } catch (_: Exception) { }
         transcriber = null
         connectionConnecting = false
         pendingStartRequested = false
+        resumeAfterCurrentTurn = false
     }
 
     private fun keepConnectionWarm(): Boolean =
