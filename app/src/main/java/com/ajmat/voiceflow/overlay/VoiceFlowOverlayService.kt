@@ -84,12 +84,18 @@ class VoiceFlowOverlayService : Service() {
 
     private val idleCloseRunnable = Runnable {
         if (serviceStopping || !keepConnectionWarm()) return@Runnable
-        if (recording || processing || connectionConnecting) {
+        if (recording || processing) {
             scheduleIdleClose()
-        } else {
+            return@Runnable
+        }
+        val idleForMs = if (lastUserActivityAtMs == 0L) GeminiConnectionIdlePolicy.IDLE_TIMEOUT_MS
+            else (SystemClock.elapsedRealtime() - lastUserActivityAtMs).coerceAtLeast(0L)
+        if (GeminiConnectionIdlePolicy.shouldClose(idleForMs)) {
             VoiceFlowLog.info(this, "Closing Gemini Live after ten minutes without dictation.")
             closeLiveSession()
             renderState("READY")
+        } else {
+            scheduleIdleClose()
         }
     }
 
@@ -246,6 +252,7 @@ class VoiceFlowOverlayService : Service() {
 
     private fun startRecording() {
         if (recording || processing) return
+        lastUserActivityAtMs = SystemClock.elapsedRealtime()
         cancelReconnect()
         if (connectionConnecting) {
             pendingStartRequested = true
