@@ -2,7 +2,9 @@ package com.ajmat.voiceflow
 
 import android.Manifest
 import android.app.Activity
+import android.app.ActivityManager
 import android.app.AlertDialog
+import android.app.ApplicationExitInfo
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Intent
@@ -35,6 +37,7 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         VoiceFlowLog.installCrashHandler(applicationContext)
+        clearUserRequestedStopState()
         migrateOfflineModelCache()
         VoiceFlowLog.info(this, "Ajmat VoiceFlow " + BuildConfig.VERSION_NAME + " settings opened.")
         buildScreen()
@@ -144,6 +147,8 @@ class MainActivity : Activity() {
         })
         content.addView(button("Turn VoiceFlow OFF").apply {
             setOnClickListener {
+                preferences.edit().putBoolean("overlay_enabled", false).apply()
+                VoiceFlowLog.info(this@MainActivity, "User requested VoiceFlow OFF.")
                 try {
                     startService(
                         Intent(this@MainActivity, VoiceFlowOverlayService::class.java)
@@ -251,6 +256,42 @@ class MainActivity : Activity() {
         }
     }
 
+    /**
+     * Android's Active apps > Stop terminates the whole process without calling
+     * Service.onTaskRemoved(). Clear only the stale persisted ON flag for that
+     * specific user-requested process exit; crashes and ordinary restarts remain sticky.
+     */
+    private fun clearUserRequestedStopState() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return
+        try {
+            val manager = getSystemService(ActivityManager::class.java) ?: return
+            val lastExit = manager.getHistoricalProcessExitReasons(packageName, 0, 1)
+                .firstOrNull() ?: return
+            val handledTimestamp = preferences.getLong("handled_user_stop_exit_timestamp", 0L)
+            val shouldClear = VoiceFlowServiceStartPolicy.shouldClearOverlayEnabledAfterExit(
+                exitReason = lastExit.reason,
+                userRequestedStopReason = ApplicationExitInfo.REASON_USER_REQUESTED,
+                exitTimestampMs = lastExit.timestamp,
+                handledExitTimestampMs = handledTimestamp
+            )
+            if (shouldClear) {
+                preferences.edit()
+                    .putBoolean("overlay_enabled", false)
+                    .putLong("handled_user_stop_exit_timestamp", lastExit.timestamp)
+                    .apply()
+                VoiceFlowLog.info(
+                    this,
+                    "Android reported a user-requested app stop; cleared stale VoiceFlow ON state."
+                )
+            }
+        } catch (error: Exception) {
+            VoiceFlowLog.warn(
+                this,
+                "Could not inspect the previous app exit reason: " + (error.message ?: "unknown error")
+            )
+        }
+    }
+
     private fun migrateOfflineModelCache() {
         if (preferences.getBoolean("cloud_only_migration_140", false)) return
         val modelsDirectory = File(filesDir, "models")
@@ -350,12 +391,6 @@ class MainActivity : Activity() {
     private fun requestPermissionsIfNeeded() {
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 7001)
-        }
-        if (
-            Build.VERSION.SDK_INT >= 33 &&
-            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
-        ) {
-            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 7002)
         }
     }
 
