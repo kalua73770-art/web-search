@@ -31,7 +31,7 @@ class GeminiLiveTranscriber(
     companion object {
         const val MODEL = "models/gemini-3.5-transcribe-live"
         private const val WS_PATH =
-            "ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
+            "ws/google.ai.generativelanguage.v1alpha.GenerativeService.BidiGenerateContentConstrained"
         private const val PCM_MIME = "audio/pcm;rate=16000"
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
         private val tokenHttp = OkHttpClient.Builder()
