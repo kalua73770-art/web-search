@@ -30,6 +30,7 @@ import com.ajmat.voiceflow.accessibility.VoiceFlowAccessibilityService
 import com.ajmat.voiceflow.audio.AudioRecorder
 import com.ajmat.voiceflow.logging.VoiceFlowLog
 import com.ajmat.voiceflow.speech.GeminiConnectionIdlePolicy
+import com.ajmat.voiceflow.speech.GeminiConnectionRecoveryPolicy
 import com.ajmat.voiceflow.speech.GeminiLiveTranscriber
 import com.ajmat.voiceflow.speech.GeminiTranscriptFormatter
 import com.ajmat.voiceflow.speech.GeminiWavTranscriber
