@@ -24,12 +24,19 @@ function normalizeLanguage(value) {
 }
 
 function buildGoogleTokenPayload(_language, now = Date.now()) {
-  // Keep the token unconstrained and send the Live setup from the Android client.
-  // This follows the official SDK connection flow and avoids a setup/token lock mismatch.
+  // Authorize resumption at token creation time. The Android Live setup still
+  // chooses its transcription/language settings; the constraint only grants
+  // the session-resumption capability to the short-lived token.
   return {
     uses: 1,
     newSessionExpireTime: new Date(now + 60_000).toISOString(),
-    expireTime: new Date(now + 15 * 60_000).toISOString(),
+    expireTime: new Date(now + 12 * 60 * 60_000).toISOString(),
+    liveConnectConstraints: {
+      model: MODEL,
+      config: {
+        sessionResumption: {},
+      },
+    },
   };
 }
 
