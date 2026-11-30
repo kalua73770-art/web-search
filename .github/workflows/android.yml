@@ -2,7 +2,7 @@ name: Android CI
 
 on:
   push:
-    branches: [main, voiceflow-rebuild, feat/voiceflow-base-model-compact-overlay, fix/voiceflow-connection-buffer-silence]
+    branches: [main, voiceflow-rebuild, feat/voiceflow-base-model-compact-overlay, fix/voiceflow-connection-buffer-silence, fix/voiceflow-1.5.7-v1beta-auth]
   pull_request:
     branches: [main]
   workflow_dispatch:
