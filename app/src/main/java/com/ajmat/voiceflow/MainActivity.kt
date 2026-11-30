@@ -133,7 +133,7 @@ class MainActivity : Activity() {
         }
         content.addView(keepWarm)
         content.addView(label(
-            "When enabled, VoiceFlow opens Gemini once in the background and reuses that Live connection for repeated dictation. Google may close a Live connection after about 10 minutes; the next tap reconnects automatically.",
+            "When enabled, VoiceFlow reuses one Gemini Live session, resumes it before Google closes the 10-minute WebSocket, and closes it after 10 minutes without dictation. A later tap opens a fresh session.",
             12f,
             false
         ))
