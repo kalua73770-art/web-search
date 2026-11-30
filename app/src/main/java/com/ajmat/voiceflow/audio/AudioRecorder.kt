@@ -9,13 +9,7 @@ import com.ajmat.voiceflow.logging.VoiceFlowLog
 import java.io.File
 import java.io.RandomAccessFile
 
-/**
- * Records mono 16 kHz PCM into a temporary WAV file. The capture loop writes
- * continuously to disk, keeping long recordings out of the Java heap.
- *
- * Optional attributionContext is supplied by Android RecognitionService callers
- * on API 31+ so microphone access is attributed to the voice-input caller.
- */
+/** Captures mono 16 kHz PCM16 and forwards ~100 ms chunks to a streaming callback. */
 class AudioRecorder(
     private val context: Context,
     private val attributionContext: Context? = null
@@ -24,6 +18,7 @@ class AudioRecorder(
         private const val SAMPLE_RATE = 16_000
         private const val CHANNEL_CONFIG = AudioFormat.CHANNEL_IN_MONO
         private const val AUDIO_FORMAT = AudioFormat.ENCODING_PCM_16BIT
+        private const val CHUNK_SAMPLES = 1_600
     }
 
     @Volatile private var recording = false
@@ -33,53 +28,65 @@ class AudioRecorder(
     private var output: RandomAccessFile? = null
     @Volatile private var dataBytes = 0L
     @Volatile private var captureError: Throwable? = null
+    @Volatile private var speechLikeChunks = 0
+    @Volatile var liveStreamFailed: Boolean = false
+        private set
+    val hasSpeechLikeAudio: Boolean
+        get() = AudioPresencePolicy.hasSpeechLikeAudio(speechLikeChunks)
     private var recordingStartedAt = 0L
 
-    fun start() {
+    private fun createAudioRecord(bufferSize: Int): Pair<AudioRecord, Int> {
+        var lastFailure: Throwable? = null
+        val sources = intArrayOf(MediaRecorder.AudioSource.VOICE_RECOGNITION, MediaRecorder.AudioSource.MIC)
+        for (source in sources) {
+            var candidate: AudioRecord? = null
+            try {
+                candidate = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && attributionContext != null) {
+                    AudioRecord.Builder()
+                        .setContext(attributionContext)
+                        .setAudioSource(source)
+                        .setAudioFormat(
+                            AudioFormat.Builder().setSampleRate(SAMPLE_RATE)
+                                .setChannelMask(CHANNEL_CONFIG).setEncoding(AUDIO_FORMAT).build()
+                        )
+                        .setBufferSizeInBytes(bufferSize).build()
+                } else {
+                    AudioRecord(source, SAMPLE_RATE, CHANNEL_CONFIG, AUDIO_FORMAT, bufferSize)
+                }
+                if (candidate.state == AudioRecord.STATE_INITIALIZED) return candidate to source
+                candidate.release()
+                candidate = null
+                lastFailure = IllegalStateException("AudioRecord source " + source + " did not initialize.")
+            } catch (error: Exception) {
+                lastFailure = error
+                try { candidate?.release() } catch (_: Exception) { }
+            }
+        }
+        throw IllegalStateException("Android could not initialize voice-recognition or microphone capture.", lastFailure)
+    }
+
+    fun start(onPcmChunk: ((ByteArray) -> Unit)? = null) {
         check(!recording) { "Already recording." }
         val minimum = AudioRecord.getMinBufferSize(SAMPLE_RATE, CHANNEL_CONFIG, AUDIO_FORMAT)
         check(minimum > 0) { "This device does not support 16 kHz mono microphone capture (code " + minimum + ")." }
-
         val bufferSize = maxOf(minimum * 2, SAMPLE_RATE)
-        val recorder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && attributionContext != null) {
-            AudioRecord.Builder()
-                .setContext(attributionContext)
-                .setAudioSource(MediaRecorder.AudioSource.MIC)
-                .setAudioFormat(
-                    AudioFormat.Builder()
-                        .setSampleRate(SAMPLE_RATE)
-                        .setChannelMask(CHANNEL_CONFIG)
-                        .setEncoding(AUDIO_FORMAT)
-                        .build()
-                )
-                .setBufferSizeInBytes(bufferSize)
-                .build()
-        } else {
-            AudioRecord(
-                MediaRecorder.AudioSource.MIC,
-                SAMPLE_RATE,
-                CHANNEL_CONFIG,
-                AUDIO_FORMAT,
-                bufferSize
-            )
-        }
-
-        check(recorder.state == AudioRecord.STATE_INITIALIZED) {
-            recorder.release()
-            "Microphone could not be initialized by Android."
-        }
+        val (recorder, audioSource) = createAudioRecord(bufferSize)
+        VoiceFlowLog.info(context, "Using microphone source=" +
+            (if (audioSource == MediaRecorder.AudioSource.VOICE_RECOGNITION) "VOICE_RECOGNITION" else "MIC") +
+            ", sampleRate=16000, chunkMs=100.")
 
         val directory = File(context.cacheDir, "voiceflow-audio").apply { mkdirs() }
         val file = File.createTempFile("voice-", ".wav", directory)
         val wav = RandomAccessFile(file, "rw")
         wav.setLength(0)
         wav.write(ByteArray(44))
-
         audioRecord = recorder
         outputFile = file
         output = wav
         dataBytes = 0L
         captureError = null
+        speechLikeChunks = 0
+        liveStreamFailed = false
         recordingStartedAt = System.currentTimeMillis()
         recorder.startRecording()
         check(recorder.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
@@ -90,7 +97,7 @@ class AudioRecorder(
         VoiceFlowLog.info(context, "Microphone recording started at 16 kHz mono.")
 
         captureThread = Thread({
-            val samples = ShortArray(2048)
+            val samples = ShortArray(CHUNK_SAMPLES)
             val bytes = ByteArray(samples.size * 2)
             try {
                 while (recording) {
@@ -104,26 +111,38 @@ class AudioRecorder(
                         }
                         wav.write(bytes, 0, index)
                         dataBytes += index
-                    } else if (
-                        count == AudioRecord.ERROR_DEAD_OBJECT ||
-                        count == AudioRecord.ERROR_INVALID_OPERATION ||
-                        count == AudioRecord.ERROR_BAD_VALUE
-                    ) {
+                        val metrics = AudioPresencePolicy.measure(samples, count)
+                        if (AudioPresencePolicy.isSpeechLike(metrics.rms, metrics.peak)) {
+                            speechLikeChunks += 1
+                        }
+                        // Keep writing the local WAV even if the live socket stalls. The
+                        // completed file is the recovery source for a fresh Live session.
+                        if (onPcmChunk != null && !liveStreamFailed) {
+                            try {
+                                onPcmChunk.invoke(if (index == bytes.size) bytes.copyOf() else bytes.copyOf(index))
+                            } catch (error: Exception) {
+                                liveStreamFailed = true
+                                VoiceFlowLog.warn(context, "Gemini audio uplink stalled; continuing local audio backup.")
+                            }
+                        }
+                    } else if (count == AudioRecord.ERROR_DEAD_OBJECT ||
+                        count == AudioRecord.ERROR_INVALID_OPERATION || count == AudioRecord.ERROR_BAD_VALUE) {
+                        if (!recording) break
                         throw IllegalStateException("Microphone read failed with AudioRecord code " + count + ".")
                     }
                 }
             } catch (error: Throwable) {
                 captureError = error
+                recording = false
             }
         }, "AjmatVoiceFlow-Audio").apply { start() }
     }
 
     @Synchronized
     fun stop(): File {
-        check(recording) { "Recording is not active." }
+        check(recording || captureThread != null) { "Recording is not active." }
         recording = false
         try { audioRecord?.stop() } catch (_: IllegalStateException) { }
-
         captureThread?.join(5_000)
         check(captureThread?.isAlive != true) {
             cancel()
@@ -137,14 +156,6 @@ class AudioRecorder(
         val file = outputFile ?: throw IllegalStateException("Audio file is unavailable.")
         val bytes = dataBytes
         val durationMs = System.currentTimeMillis() - recordingStartedAt
-        if (bytes < 3_200L) {
-            wav.close()
-            file.delete()
-            output = null
-            outputFile = null
-            throw IllegalStateException("No usable microphone audio was captured (" + bytes + " bytes). Check microphone access and try again.")
-        }
-
         wav.seek(0)
         writeAscii(wav, "RIFF")
         writeIntLe(wav, (bytes + 36L).coerceAtMost(Int.MAX_VALUE.toLong()).toInt())
@@ -162,23 +173,22 @@ class AudioRecorder(
         wav.close()
         output = null
         outputFile = null
-
-        VoiceFlowLog.info(context, "Recording stopped; durationMs=" + durationMs + ", pcmBytes=" + bytes + ".")
+        VoiceFlowLog.info(context, "Recording stopped; durationMs=" + durationMs +
+            ", pcmBytes=" + bytes + ", speechLikeChunks=" + speechLikeChunks +
+            ", liveStreamFailed=" + liveStreamFailed + ".")
         captureError?.let {
             file.delete()
-            VoiceFlowLog.error(context, "Microphone capture thread failed.", it)
-            throw IllegalStateException("Microphone capture failed: " + it.message, it)
+            VoiceFlowLog.error(context, "Microphone / live audio stream failed.", it)
+            throw IllegalStateException("Audio capture or live streaming failed: " + (it.message ?: "unknown error"), it)
         }
         return file
     }
 
     @Synchronized
     fun cancel() {
-        if (recording) {
-            recording = false
-            try { audioRecord?.stop() } catch (_: Exception) { }
-            captureThread?.join(2_000)
-        }
+        recording = false
+        try { audioRecord?.stop() } catch (_: Exception) { }
+        try { captureThread?.join(2_000) } catch (_: InterruptedException) { Thread.currentThread().interrupt() }
         try { audioRecord?.release() } catch (_: Exception) { }
         try { output?.close() } catch (_: Exception) { }
         audioRecord = null
@@ -186,22 +196,15 @@ class AudioRecorder(
         output = null
         outputFile?.delete()
         outputFile = null
-        VoiceFlowLog.info(context, "Recording cancelled; temporary file removed.")
+        VoiceFlowLog.info(context, "Recording cancelled; temporary audio removed.")
     }
 
-    private fun writeAscii(file: RandomAccessFile, value: String) {
-        file.write(value.toByteArray(Charsets.US_ASCII))
-    }
-
+    private fun writeAscii(file: RandomAccessFile, value: String) { file.write(value.toByteArray(Charsets.US_ASCII)) }
     private fun writeIntLe(file: RandomAccessFile, value: Int) {
-        file.write(value and 0xff)
-        file.write((value ushr 8) and 0xff)
-        file.write((value ushr 16) and 0xff)
-        file.write((value ushr 24) and 0xff)
+        file.write(value and 0xff); file.write((value ushr 8) and 0xff)
+        file.write((value ushr 16) and 0xff); file.write((value ushr 24) and 0xff)
     }
-
     private fun writeShortLe(file: RandomAccessFile, value: Int) {
-        file.write(value and 0xff)
-        file.write((value ushr 8) and 0xff)
+        file.write(value and 0xff); file.write((value ushr 8) and 0xff)
     }
 }

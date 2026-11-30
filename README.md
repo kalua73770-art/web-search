@@ -1,121 +1,87 @@
-# Ajmat VoiceFlow 1.2.0
+# Ajmat VoiceFlow 1.5.4
 
-Ajmat VoiceFlow is a native Android voice-typing companion built to keep the user's existing keyboard. It does **not** install or replace Samsung Keyboard.
+Ajmat VoiceFlow is an Android voice-typing companion. It keeps the user's existing keyboard (including Samsung Keyboard) and shows one small floating microphone button.
 
-## Main workflow
+## One-button dictation
 
-1. Keep Samsung Keyboard selected as your normal keyboard.
-2. Open Ajmat VoiceFlow once and download Tiny Q5 or Small Q5.
-3. Allow **Display over other apps**.
-4. Focus a text field in WhatsApp, browser, documents, or another app.
-5. Start the VoiceFlow floating panel, speak, then press Stop.
-6. VoiceFlow copies the recognized text. If the optional Paste Helper is enabled, it also attempts Android's paste action into the focused field. Otherwise use Samsung Keyboard's clipboard/paste key.
+1. Open Ajmat VoiceFlow and tap TURN VOICEFLOW ON once.
+2. VoiceFlow can establish a warm Gemini Live connection in the background.
+3. Open any text field. When the software keyboard appears, a small floating mic is shown.
+4. Tap once to start speaking. Tap again to finish, transcribe, and insert the text.
+5. Repeated dictation turns reuse the same Gemini Live WebSocket when the connection remains valid.
 
-The floating panel is the primary voice-typing route. A standard Android `RecognitionService` is also registered; the Samsung/OEM keyboard decides whether a third-party provider is exposed in its voice-input menu.
+The connection is only warmed while VoiceFlow is ON. Turn VoiceFlow OFF to stop the foreground service and close the Live session. Google can close a Live WebSocket after approximately 10 minutes; when that happens, the next mic tap obtains a fresh token and reconnects. A fixed millisecond-level connection time cannot be guaranteed because network and server latency vary.
 
-## Version 1.2 changes
+The "Keep Gemini connected while VoiceFlow is ON" setting is enabled by default. Turn it off to connect only when the mic is tapped.
 
-- Native Whisper inference is compiled with `-O3` even for the debug-signed APK. The previous debug APK used an unoptimized native build, which can make CPU inference much slower on phones.
-- Whisper's progress callback is now connected to the floating panel and local diagnostics.
-- The overlay now has a cooperative **Cancel** action; it requests a safe native abort rather than leaving a permanent Processing state.
-- Native inference has a 120-second safety timeout. On expiry the app cancels the current graph computation and shows a useful error instead of waiting indefinitely.
-- Decoding uses greedy `best_of=1` and no temperature-retry loop to reduce unnecessary CPU work for voice typing.
-- Native logs include CPU/system information, inference start/end, progress, segment count, and native error codes. Dictated text is never written to logs.
-- Optional Paste Helper permission state is shown in the app. Instructions for Android's **Allow restricted settings** gate are included; clipboard paste remains usable without Accessibility access.
-- App version is 1.2.0 / versionCode 3.
+## Cloud transcription
 
-## Models
+Version 1.5.0 uses Google Gemini 3.5 Transcribe Live:
 
-- **Tiny Q5** — approximately 32 MB download; lighter and quicker to load, but less accurate for Hindi and mixed-language speech.
-- **Small Q5** — approximately 190 MB download; generally preferable for Hindi accuracy, but requires more RAM and CPU time.
+- Model: models/gemini-3.5-transcribe-live
+- Connection: direct Android-to-Gemini WebSocket
+- Audio: mono PCM16, 16 kHz, streamed in approximately 100 ms chunks
+- Transcription: verbatim mode, with auto language detection or explicit Hindi/English selection
+- Final event: serverContent.inputTranscription.text; interim events are shown as listening status
+- Offline Whisper is not used by the floating dictation flow; a network connection is required.
 
-Download models from the app screen. Model files are stored inside app-private storage and checked against SHA-1 before being accepted. The currently selected model is not included in the APK.
+Audio is streamed to Google while the microphone is active. VoiceFlow does not save dictated text or audio in diagnostic logs. Temporary local WAV data is deleted when dictation finishes or is cancelled.
 
-## Language selection
+## Output language
 
-- **Auto detect (Hindi + English)**: best starting point for Hinglish/code-switching.
-- **Hindi only**: use when speaking mostly Hindi.
-- **English only**: use when speaking English.
+Choose one option in the app:
 
-Automatic language detection is not perfect on very short clips. For best results, speak a complete phrase for at least 2–3 seconds, avoid background noise, and keep the phone microphone unobstructed.
+- **Auto detect** — lets Gemini detect the spoken language and keeps the model's original script.
+- **Hindi** — sends a Hindi language hint and keeps Devanagari output.
+- **English** — sends an English language hint.
+- **Hinglish** — leaves language detection open so Hindi-English code-switching is not forced into Hindi-only recognition, then transliterates any Devanagari output into Latin letters using Android ICU. Roman spellings remain best-effort and may not match every colloquial spelling.
+
+Changing the language while VoiceFlow is ON reconnects the idle Live session so the next dictation uses the new setting.
+
+## Direct text insertion
+
+The optional Accessibility helper shows the floating mic when Android reports the software keyboard window; it does not require every app to expose a standard editable node. This is important for custom chat composers and note editors. When insertion is supported, VoiceFlow uses Android's ACTION_SET_TEXT at the current cursor/selection. Placeholder hints such as "Message…" and "Search" are excluded from the existing text, so they are not inserted before the transcript.
+
+The dictated transcript is also copied to the clipboard even when direct insertion succeeds. For custom editors that reject direct insertion, VoiceFlow uses the clipboard and Android paste action. The system may briefly show its paste preview.
+
+## Secure API key handling
+
+The Android app never contains the long-lived Google API key.
+
+1. Android sends health checks and one-use token requests through a small Cloudflare Worker gateway; the gateway forwards only GET /api/health and POST /api/live-token to Vercel. Android falls back to Vercel directly if the gateway is unreachable.
+2. The Cloudflare Worker does not store the Gemini API key. Vercel reads GEMINI_API_KEY from its Environment Variables and provisions a one-use, short-lived ephemeral token without pre-binding session setup fields.
+3. Android connects directly to Gemini's BidiGenerateContentConstrained WebSocket using the access_token query parameter, then sends the Live setup frame. Auto-detect and Hinglish omit languageCodes; Hindi passes hi-IN; English passes en-US.
+4. The token is configured for one Live API session and expires.
+
+Required Vercel environment variable: GEMINI_API_KEY
+
+Backend endpoints (forwarded through the Cloudflare Worker gateway):
+- GET /api/health — returns service health and whether the secret is configured (never returns the key).
+- POST /api/live-token — mints a one-use ephemeral token that expires after 15 minutes; each session must start within 60 seconds.
+- The gateway is restricted to these two paths and forwards the caller IP for the Vercel token broker's rate limiter.
+
+The token broker uses a best-effort per-instance IP rate limit. It is suitable for the intended small personal test group, but it is not a substitute for durable user authentication or distributed rate limiting if the app is opened to the public.
 
 ## Permissions
 
-Required for floating dictation:
+Required:
 - Microphone
+- Internet
 - Display over other apps
-- Notifications (on Android 13+; needed for the foreground microphone service notification)
+- Notifications on Android 13+ for the foreground service
 
-Optional:
-- Accessibility / Paste Helper. This permission is **not required** for recording or transcription. Without it, the recognized text is placed on the clipboard and can be pasted through Samsung Keyboard.
+For automatic keyboard visibility detection and insertion:
+- Enable Ajmat VoiceFlow in Android Accessibility settings.
+- On Android 13+ install flows that restrict accessibility services, open App info and allow restricted settings if Android asks.
 
-### Android restricted-settings warning
+The floating button appears when the software keyboard window is detected, even if the active app does not expose a standard editable node. Automatic insertion into custom or protected editors remains app-dependent; the transcript is still available on the clipboard.
 
-On some Android/Samsung versions, enabling an Accessibility service for a sideloaded app is blocked until the user explicitly allows it:
+## Privacy and limits
 
-1. Settings → Apps → Ajmat VoiceFlow → tap the three-dot menu.
-2. Choose **Allow restricted settings**.
-3. Return to Settings → Accessibility → Installed apps → Ajmat VoiceFlow Paste Helper → Allow.
+The Free Tier model may use submitted audio/transcripts to improve Google products. Do not dictate sensitive legal, financial, or personal information on the Free Tier unless that data handling is acceptable to you. The app sends audio to Google in real time; do not use it without a network connection.
 
-The exact wording/menu placement depends on the Android/Samsung version. **Turning Play Protect off does not grant Accessibility access** and is not required for VoiceFlow to run. Keep Play Protect enabled when possible.
+Each ephemeral token is limited to one Live API session. The warm WebSocket is reused across multiple dictated turns by sending audioStreamEnd after each turn. Google may close an individual WebSocket after around 10 minutes; VoiceFlow detects disconnection and reconnects on the next mic tap. Latency, transliteration quality, and app-specific keyboard behavior must be checked on the actual Samsung device.
 
-Some secure or protected text fields block clipboard paste or Accessibility paste. VoiceFlow does not bypass those protections.
+## Diagnostics
 
-## Diagnostics and recovery
-
-Open **View logs and diagnostics** to view:
-- recording start/stop, duration, and captured audio bytes;
-- model download, checksum, and load timing;
-- native CPU/system information;
-- Whisper progress percentages and number of recognized segments;
-- native inference duration and error codes;
-- cancellation/timeout events and stack traces.
-
-The logs intentionally do not contain dictated text or recorded audio. They are stored locally in app-private storage. Use **Copy diagnostic logs** to share them.
-
-The overlay shows:
-- live engine progress when Whisper reports it;
-- elapsed inference time;
-- a Cancel button while recognition is running;
-- actionable error text on failures.
-
-Native cancellation is cooperative: Whisper stops at a safe compute boundary, so the overlay may take a short moment to return after Cancel is pressed. Normal inference is limited to 120 seconds.
-
-## Online fallback
-
-Leave the endpoint empty for fully offline recognition. If configured, VoiceFlow first sends a temporary WAV to the supplied HTTPS endpoint using multipart fields:
-- `audio`: mono 16 kHz PCM WAV
-- `language`: `auto`, `hi`, or `en`
-
-Expected response:
-
-    {"text":"recognized words here"}
-
-Any connection/HTTP/response failure falls back to the downloaded offline model. This repository does not host a speech-inference service. Use a no-retention endpoint if you want recordings not to be stored remotely.
-
-## Build
-
-Requirements:
-- JDK 17
-- Android SDK Platform 35
-- Android NDK `27.2.12479018`
-- CMake `3.22.1`
-- Gradle `8.9`
-
-Commands:
-
-    gradle --no-daemon :app:testDebugUnitTest
-    gradle --no-daemon :app:assembleDebug
-
-The native build fetches whisper.cpp tag `v1.7.1`, compiles for `arm64-v8a` and `x86_64`, and uses optimized native compile flags even for the debug APK. GitHub Actions runs unit tests and assembles the APK artifact `Ajmat-VoiceFlow-debug`.
-
-Output:
-
-    app/build/outputs/apk/debug/app-debug.apk
-
-## Real-device testing
-
-CI verifies Kotlin unit tests and Android native APK assembly. It cannot exercise a physical Samsung microphone, measure live recognition latency on the handset, or guarantee that One UI lists third-party recognition providers. These require handset verification.
-
-Whisper.cpp is MIT licensed: https://github.com/ggml-org/whisper.cpp
-Multilingual quantized model files: https://huggingface.co/ggerganov/whisper.cpp
+Local logs include connection status, timings, PCM byte counts and errors. Dictated words and focused-field text are not logged. Use Copy diagnostic logs when reporting a problem.

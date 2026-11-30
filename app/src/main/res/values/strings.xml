@@ -1,4 +1,4 @@
 <resources>
     <string name="app_name">Ajmat VoiceFlow</string>
-    <string name="accessibility_description">Allows Ajmat VoiceFlow to paste its own dictated transcript into the currently focused text field when you tap Paste. It does not read or store screen content.</string>
+    <string name="accessibility_description">Detects when the keyboard is visible and can insert the Ajmat VoiceFlow transcript into the currently focused editable field. To preserve text around the cursor, it momentarily reads only that active field; it does not save field content or send it anywhere.</string>
 </resources>

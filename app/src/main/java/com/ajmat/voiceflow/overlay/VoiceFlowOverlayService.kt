@@ -13,81 +13,113 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.graphics.PixelFormat
+import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.SystemClock
 import android.provider.Settings
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.WindowManager
 import android.widget.Button
-import android.widget.LinearLayout
-import android.widget.ProgressBar
-import android.widget.TextView
-import android.widget.Toast
 import com.ajmat.voiceflow.MainActivity
 import com.ajmat.voiceflow.accessibility.VoiceFlowAccessibilityService
 import com.ajmat.voiceflow.audio.AudioRecorder
 import com.ajmat.voiceflow.logging.VoiceFlowLog
-import com.ajmat.voiceflow.speech.ModelCatalog
-import com.ajmat.voiceflow.speech.TranscriptionPipeline
-import com.ajmat.voiceflow.speech.WhisperEngine
+import com.ajmat.voiceflow.speech.GeminiConnectionIdlePolicy
+import com.ajmat.voiceflow.speech.GeminiConnectionRecoveryPolicy
+import com.ajmat.voiceflow.speech.GeminiLiveTranscriber
+import com.ajmat.voiceflow.speech.GeminiTranscriptFormatter
+import com.ajmat.voiceflow.speech.GeminiWavTranscriber
 import java.io.File
 import java.util.concurrent.Executors
 
 class VoiceFlowOverlayService : Service() {
     companion object {
         const val ACTION_STOP = "com.ajmat.voiceflow.action.STOP_OVERLAY"
+        const val ACTION_RECONNECT = "com.ajmat.voiceflow.action.RECONNECT"
+        @Volatile private var activeInstance: VoiceFlowOverlayService? = null
         private const val CHANNEL_ID = "voiceflow_overlay"
         private const val NOTIFICATION_ID = 7101
+
+        fun onKeyboardVisibilityChanged(visible: Boolean) {
+            val service = activeInstance ?: return
+            service.mainHandler.post {
+                val enabled = service.getSharedPreferences("voiceflow", Context.MODE_PRIVATE)
+                    .getBoolean("overlay_enabled", false)
+                if (!enabled) return@post
+                if (visible) service.showOverlay()
+                else if (!service.recording && !service.processing) service.hideOverlay()
+            }
+        }
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val worker = Executors.newSingleThreadExecutor()
     private var windowManager: WindowManager? = null
-    private var overlayView: LinearLayout? = null
-    private var statusView: TextView? = null
-    private var progressBar: ProgressBar? = null
-    private var startStopButton: Button? = null
-    private var cancelButton: Button? = null
-    private var pasteButton: Button? = null
-    private var recorder: AudioRecorder? = null
+    private var overlayButton: Button? = null
+    private var windowLayout: WindowManager.LayoutParams? = null
+
+    @Volatile private var recorder: AudioRecorder? = null
+    @Volatile private var transcriber: GeminiLiveTranscriber? = null
     @Volatile private var recording = false
     @Volatile private var processing = false
-    @Volatile private var closeWhenFinished = false
-    @Volatile private var cancellationRequested = false
-    @Volatile private var currentProgress = 0
-    private var lastTranscript = ""
-    private var processingStartedAt = 0L
+    @Volatile private var connectionConnecting = false
+    @Volatile private var connectionGeneration = 0
+    @Volatile private var pendingStartRequested = false
+    @Volatile private var serviceStopping = false
+    @Volatile private var rotateAfterCurrentTurn = false
+    @Volatile private var lastUserActivityAtMs = 0L
+    @Volatile private var reconnectAttempt = 0
 
-    private val progressTicker = object : Runnable {
-        override fun run() {
-            if (processing) {
-                val elapsedSeconds = (System.currentTimeMillis() - processingStartedAt) / 1000L
-                if (cancellationRequested) {
-                    setStatus("Stopping safely… " + elapsedSeconds + "s elapsed.")
-                } else {
-                    val progressText = if (currentProgress > 0) {
-                        "Whisper: " + currentProgress + "% · "
-                    } else {
-                        "Whisper is warming up · "
-                    }
-                    setStatus(progressText + elapsedSeconds + "s elapsed. Cancel is available.")
-                }
-                mainHandler.postDelayed(this, 2_000L)
-            }
+    private val reconnectRunnable: Runnable = Runnable {
+        if (serviceStopping || recording || processing || connectionConnecting) return@Runnable
+        if (shouldMaintainLiveConnection()) {
+            VoiceFlowLog.info(this, "Retrying the Gemini Live connection after a socket disconnect.")
+            warmConnection()
+        }
+    }
+
+    private val idleCloseRunnable: Runnable = Runnable { handleIdleClose() }
+
+    private fun handleIdleClose() {
+        if (serviceStopping || !keepConnectionWarm()) return
+        if (recording || processing) {
+            mainHandler.postDelayed(idleCloseRunnable, 1_000L)
+            return
+        }
+        val idleForMs = if (lastUserActivityAtMs == 0L) GeminiConnectionIdlePolicy.IDLE_TIMEOUT_MS
+            else (SystemClock.elapsedRealtime() - lastUserActivityAtMs).coerceAtLeast(0L)
+        if (GeminiConnectionIdlePolicy.shouldClose(idleForMs)) {
+            VoiceFlowLog.info(this, "Closing Gemini Live after ten minutes without dictation.")
+            closeLiveSession()
+            renderState("READY")
+        } else {
+            scheduleIdleClose()
         }
     }
 
     override fun onCreate() {
         super.onCreate()
+        activeInstance = this
         createNotificationChannel()
-        VoiceFlowLog.info(this, "Floating voice service created.")
+        VoiceFlowLog.info(this, "Gemini Live floating service created.")
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        val preferences = getSharedPreferences("voiceflow", Context.MODE_PRIVATE)
         if (intent?.action == ACTION_STOP) {
-            stopEverything()
+            preferences.edit().putBoolean("overlay_enabled", false).apply()
+            stopEverything(startId)
+            return START_NOT_STICKY
+        }
+
+        val enabled = preferences.getBoolean("overlay_enabled", false)
+        if (!VoiceFlowServiceStartPolicy.shouldStart(intent?.action, ACTION_STOP, enabled)) {
+            VoiceFlowLog.info(this, "Ignoring service start because VoiceFlow is disabled.")
+            finishAndStop(startId)
             return START_NOT_STICKY
         }
 
@@ -103,86 +135,58 @@ class VoiceFlowOverlayService : Service() {
             }
         } catch (error: Exception) {
             VoiceFlowLog.error(this, "Could not start microphone foreground service.", error)
-            Toast.makeText(this, "VoiceFlow could not start. Open the app and allow microphone access.", Toast.LENGTH_LONG).show()
-            stopSelf()
+            finishAndStop(startId)
             return START_NOT_STICKY
         }
 
         if (!Settings.canDrawOverlays(this)) {
-            VoiceFlowLog.warn(this, "Overlay permission missing; stopping floating panel.")
-            Toast.makeText(this, "Allow Display over other apps for Ajmat VoiceFlow.", Toast.LENGTH_LONG).show()
-            finishAndStop()
+            VoiceFlowLog.warn(this, "Overlay permission is missing; VoiceFlow service will stop.")
+            finishAndStop(startId)
             return START_NOT_STICKY
         }
+
+        serviceStopping = false
         showOverlay()
-        return START_NOT_STICKY
+        VoiceFlowAccessibilityService.instance?.refreshKeyboardState()
+
+        if (intent?.action == ACTION_RECONNECT) {
+            if (!recording && !processing) {
+                closeLiveSession()
+                if (keepConnectionWarm()) warmConnection()
+            } else {
+                VoiceFlowLog.info(this, "Settings changed during an active dictation; new settings apply after it finishes.")
+            }
+        } else if (keepConnectionWarm()) {
+            warmConnection()
+        }
+        return START_STICKY
     }
 
     private fun showOverlay() {
-        if (overlayView != null) return
+        if (overlayButton != null) return
         windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
 
-        val panel = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(12), dp(10), dp(12), dp(10))
-            setBackgroundColor(0xFFF7F9FA.toInt())
-            elevation = dp(10).toFloat()
-        }
-        val heading = TextView(this).apply {
-            text = "Ajmat VoiceFlow"
-            textSize = 15f
-            setTextColor(0xFF162D2B.toInt())
-            setPadding(0, 0, 0, dp(5))
-        }
-        statusView = TextView(this).apply {
-            text = "Ready. Keep your cursor in a text field."
-            textSize = 12f
-            setTextColor(0xFF4D5D5B.toInt())
-            setPadding(0, 0, 0, dp(6))
-        }
-        progressBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
-            max = 100
-            progress = 0
-            isIndeterminate = false
-            visibility = ProgressBar.GONE
-        }
-
-        val buttons = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        startStopButton = Button(this).apply {
-            text = "🎙 Start"
+        val mic = Button(this).apply {
+            text = "🎙"
+            textSize = 18f
             isAllCaps = false
-            setOnClickListener { if (recording) stopAndTranscribe() else startRecording() }
+            minWidth = 0
+            minHeight = 0
+            setPadding(0, 0, 0, 0)
+            gravity = Gravity.CENTER
+            includeFontPadding = false
+            stateListAnimator = null
+            contentDescription = "Start VoiceFlow dictation"
+            background = circleBackground(0xFF263FBD.toInt())
+            setTextColor(0xFFFFFFFF.toInt())
+            setOnClickListener {
+                if (recording) stopAndTranscribe() else startRecording()
+            }
         }
-        cancelButton = Button(this).apply {
-            text = "Cancel"
-            isAllCaps = false
-            isEnabled = false
-            setOnClickListener { cancelTranscription() }
-        }
-        pasteButton = Button(this).apply {
-            text = "Paste"
-            isAllCaps = false
-            isEnabled = false
-            setOnClickListener { pasteTranscript() }
-        }
-        val closeButton = Button(this).apply {
-            text = "×"
-            isAllCaps = false
-            setOnClickListener { stopEverything() }
-        }
-
-        buttons.addView(startStopButton, weighted(1.1f))
-        buttons.addView(cancelButton, weighted(0.85f))
-        buttons.addView(pasteButton, weighted(0.85f))
-        buttons.addView(closeButton, weighted(0.4f))
-        panel.addView(heading)
-        panel.addView(statusView)
-        panel.addView(progressBar)
-        panel.addView(buttons)
 
         val layout = WindowManager.LayoutParams(
-            dp(330),
-            WindowManager.LayoutParams.WRAP_CONTENT,
+            dp(46),
+            dp(46),
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
             } else {
@@ -195,53 +199,233 @@ class VoiceFlowOverlayService : Service() {
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.END
-            x = dp(10)
-            y = dp(150)
+            x = dp(14)
+            y = dp(190)
+        }
+
+        var downRawX = 0f
+        var downRawY = 0f
+        var startX = 0
+        var startY = 0
+        var moved = false
+        mic.setOnTouchListener { view, event ->
+            when (event.action) {
+                MotionEvent.ACTION_DOWN -> {
+                    downRawX = event.rawX
+                    downRawY = event.rawY
+                    startX = layout.x
+                    startY = layout.y
+                    moved = false
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = (event.rawX - downRawX).toInt()
+                    val dy = (event.rawY - downRawY).toInt()
+                    if (kotlin.math.abs(dx) + kotlin.math.abs(dy) > dp(5)) moved = true
+                    if (moved) {
+                        layout.x = (startX - dx).coerceAtLeast(0)
+                        layout.y = (startY + dy).coerceAtLeast(0)
+                        try { windowManager?.updateViewLayout(mic, layout) } catch (_: Exception) { }
+                    }
+                    true
+                }
+                MotionEvent.ACTION_UP -> {
+                    if (!moved) view.performClick()
+                    true
+                }
+                MotionEvent.ACTION_CANCEL -> true
+                else -> true
+            }
         }
 
         try {
-            windowManager?.addView(panel, layout)
-            overlayView = panel
-            VoiceFlowLog.info(this, "Floating panel attached; it does not take focus from Samsung Keyboard.")
+            windowManager?.addView(mic, layout)
+            overlayButton = mic
+            windowLayout = layout
+            renderState("READY")
+            VoiceFlowLog.info(this, "Single 46dp draggable VoiceFlow mic attached.")
         } catch (error: Exception) {
-            VoiceFlowLog.error(this, "Unable to attach floating panel.", error)
+            overlayButton = null
+            windowLayout = null
+            VoiceFlowLog.error(this, "Unable to attach floating mic.", error)
             finishAndStop()
         }
     }
 
+    private fun hideOverlay() {
+        try { overlayButton?.let { windowManager?.removeView(it) } } catch (_: Exception) { }
+        overlayButton = null
+        windowLayout = null
+    }
+
     private fun startRecording() {
-        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-            setStatus("Microphone permission missing. Open VoiceFlow and allow Microphone.")
+        if (recording || processing) return
+        lastUserActivityAtMs = SystemClock.elapsedRealtime()
+        cancelReconnect()
+        if (connectionConnecting) {
+            pendingStartRequested = true
+            renderState("CONNECT")
             return
         }
 
-        val preferences = getSharedPreferences("voiceflow", Context.MODE_PRIVATE)
-        val model = ModelCatalog.byId(preferences.getString("model_id", "small-q5"))
-        val filename = preferences.getString("model_file", model.fileName) ?: model.fileName
-        val modelFile = File(File(filesDir, "models"), filename)
-        if (!modelFile.isFile || modelFile.length() < model.minimumBytes) {
-            setStatus("Offline model missing. Download it from the app first.")
-            VoiceFlowLog.warn(this, "Recording blocked because selected model is missing.")
+        cancelIdleClose()
+        val readySession = transcriber
+        if (readySession?.isConnected == true) {
+            beginRecordingWithSession(readySession)
             return
         }
 
-        try {
-            recorder = AudioRecorder(this).also { it.start() }
-            recording = true
-            lastTranscript = ""
-            currentProgress = 0
-            progressBar?.progress = 0
-            progressBar?.visibility = ProgressBar.GONE
-            pasteButton?.isEnabled = false
-            cancelButton?.isEnabled = false
-            startStopButton?.text = "■ Stop"
-            startStopButton?.isEnabled = true
-            setStatus("Listening… speak, then press Stop.")
-        } catch (error: Exception) {
-            recorder?.cancel()
-            recorder = null
-            VoiceFlowLog.error(this, "Could not start microphone from floating panel.", error)
-            setStatus(error.message ?: "Could not start microphone.")
+        pendingStartRequested = true
+        warmConnection()
+    }
+
+    /**
+     * Establishes one Live connection when VoiceFlow is enabled. The same
+     * WebSocket is reused for successive tap-to-talk turns until Google closes it.
+     */
+    private fun createLiveTranscriber(language: String): GeminiLiveTranscriber {
+        lateinit var session: GeminiLiveTranscriber
+        session = GeminiLiveTranscriber(
+            language = language,
+            onPartialTranscript = {
+                mainHandler.post {
+                    if (recording) renderState("HEARING")
+                }
+            },
+            onGoAway = {
+                mainHandler.post { handleGoAway(session) }
+            },
+            onDisconnected = { reason ->
+                mainHandler.post { handleUnexpectedDisconnect(session, reason) }
+            }
+        )
+        return session
+    }
+
+    private fun warmConnection() {
+        if (serviceStopping) return
+        if (lastUserActivityAtMs == 0L) lastUserActivityAtMs = SystemClock.elapsedRealtime()
+        cancelReconnect()
+        if (connectionConnecting) return
+        val existing = transcriber
+        if (existing?.isConnected == true) {
+            scheduleIdleClose()
+            if (pendingStartRequested) {
+                pendingStartRequested = false
+                beginRecordingWithSession(existing)
+            } else {
+                renderState("READY")
+            }
+            return
+        }
+
+        connectionConnecting = true
+        val attempt = ++connectionGeneration
+        val language = getSharedPreferences("voiceflow", Context.MODE_PRIVATE)
+            .getString("language", "auto") ?: "auto"
+        VoiceFlowLog.info(this, "Opening persistent Gemini Live connection; language=" + language + ".")
+
+        worker.execute {
+            var newSession: GeminiLiveTranscriber? = null
+            try {
+                val connectedSession = createLiveTranscriber(language)
+                newSession = connectedSession
+                val connectStartedAtMs = SystemClock.elapsedRealtime()
+                connectedSession.connect()
+                VoiceFlowLog.info(this, "Gemini Live connection setup completed in " +
+                    (SystemClock.elapsedRealtime() - connectStartedAtMs) + "ms.")
+                if (serviceStopping || attempt != connectionGeneration) {
+                    connectedSession.cancel()
+                    return@execute
+                }
+                val previousSession = transcriber
+                transcriber = connectedSession
+                if (previousSession !== connectedSession) previousSession?.cancel()
+                mainHandler.post {
+                    if (attempt != connectionGeneration) return@post
+                    connectionConnecting = false
+                    if (serviceStopping) return@post
+                    if (!connectedSession.isConnected) {
+                        handleUnexpectedDisconnect(connectedSession, "Socket closed immediately after setup.")
+                        return@post
+                    }
+                    reconnectAttempt = 0
+                    rotateAfterCurrentTurn = false
+                    VoiceFlowLog.info(this, "Gemini Live warm connection ready for tap-to-talk.")
+                    scheduleIdleClose()
+                    if (pendingStartRequested) {
+                        pendingStartRequested = false
+                        beginRecordingWithSession(connectedSession)
+                    } else {
+                        renderState("READY")
+                    }
+                }
+            } catch (error: Exception) {
+                newSession?.cancel()
+                mainHandler.post {
+                    if (attempt != connectionGeneration) return@post
+                    connectionConnecting = false
+                    if (!serviceStopping && shouldMaintainLiveConnection()) {
+                        renderState(if (pendingStartRequested) "CONNECT" else "READY")
+                        VoiceFlowLog.error(this, "Could not prepare the Gemini Live connection; automatic retry scheduled.", error)
+                        scheduleReconnect()
+                    } else if (!serviceStopping) {
+                        pendingStartRequested = false
+                        renderState("ERROR")
+                        VoiceFlowLog.error(this, "Could not prepare the Gemini Live connection.", error)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun beginRecordingWithSession(session: GeminiLiveTranscriber) {
+        if (serviceStopping || recording || processing) return
+        cancelIdleClose()
+        lastUserActivityAtMs = SystemClock.elapsedRealtime()
+        lastUserActivityAtMs = SystemClock.elapsedRealtime()
+        if (!session.isConnected) {
+            transcriber = null
+            pendingStartRequested = true
+            warmConnection()
+            return
+        }
+
+        processing = true
+        renderState("CONNECT")
+        worker.execute {
+            var failedRecorder: AudioRecorder? = null
+            try {
+                session.beginNewTurn()
+                val newRecorder = AudioRecorder(this)
+                failedRecorder = newRecorder
+                newRecorder.start { pcm -> session.sendPcmChunk(pcm) }
+                recorder = newRecorder
+
+                mainHandler.post {
+                    if (serviceStopping) {
+                        newRecorder.cancel()
+                        return@post
+                    }
+                    processing = false
+                    recording = true
+                    renderState("HEARING")
+                    VoiceFlowLog.info(this, "Gemini Live microphone is streaming; tap the mic again to finish.")
+                }
+            } catch (error: Exception) {
+                failedRecorder?.cancel()
+                session.cancel()
+                if (transcriber === session) transcriber = null
+                recorder = null
+                mainHandler.post {
+                    processing = false
+                    recording = false
+                    if (!serviceStopping) {
+                        renderState("ERROR")
+                        VoiceFlowLog.error(this, "Could not start microphone capture.", error)
+                    }
+                }
+            }
         }
     }
 
@@ -249,186 +433,357 @@ class VoiceFlowOverlayService : Service() {
         if (!recording || processing) return
         recording = false
         processing = true
-        closeWhenFinished = false
-        cancellationRequested = false
-        currentProgress = 0
-        progressBar?.progress = 0
-        progressBar?.visibility = ProgressBar.VISIBLE
-        startStopButton?.isEnabled = false
-        startStopButton?.text = "Processing…"
-        cancelButton?.isEnabled = true
-        cancelButton?.text = "Cancel"
+        renderState("FINAL")
 
-        val audioFile = try {
-            recorder?.stop() ?: throw IllegalStateException("No active recording.")
-        } catch (error: Exception) {
-            recorder?.cancel()
-            recorder = null
-            processing = false
-            startStopButton?.isEnabled = true
-            startStopButton?.text = "🎙 Start"
-            cancelButton?.isEnabled = false
-            VoiceFlowLog.error(this, "Microphone stop failed.", error)
-            setStatus(error.message ?: "Recording failed.")
-            return
-        }
-
-        recorder = null
-        val language = getSharedPreferences("voiceflow", Context.MODE_PRIVATE)
+        val activeRecorder = recorder
+        val activeSession = transcriber
+        lastUserActivityAtMs = SystemClock.elapsedRealtime()
+        val keepOpen = keepConnectionWarm()
+        val outputMode = getSharedPreferences("voiceflow", Context.MODE_PRIVATE)
             .getString("language", "auto") ?: "auto"
-        processingStartedAt = System.currentTimeMillis()
-        setStatus("Audio captured. Starting optimized Whisper…")
-        mainHandler.removeCallbacks(progressTicker)
-        mainHandler.postDelayed(progressTicker, 2_000L)
-        VoiceFlowLog.info(this, "Overlay stopped recording; starting optimized transcription.")
+        VoiceFlowLog.info(this, "User ended dictation; waiting for final Gemini transcript.")
 
         worker.execute {
+            var audioFile: File? = null
+            var replayedFromLocalAudio = false
             try {
-                val result = TranscriptionPipeline.transcribe(
-                    this,
-                    audioFile,
-                    language,
-                    onStatus = { message -> mainHandler.post { if (processing) setStatus(message) } },
-                    onProgress = { value ->
-                        mainHandler.post {
-                            currentProgress = value
-                            progressBar?.progress = value
-                            if (processing && !cancellationRequested) {
-                                setStatus("Whisper is processing audio: " + value + "%")
-                            }
+                // stop() joins the capture thread. Every PCM chunk has therefore
+                // been queued before audioStreamEnd is sent on the same WebSocket.
+                audioFile = activeRecorder?.stop()
+                recorder = null
+
+                if (activeRecorder?.hasSpeechLikeAudio != true) {
+                    try {
+                        activeSession?.finishEmptyTurn()
+                    } catch (emptyTurnError: Exception) {
+                        activeSession?.cancel()
+                        if (transcriber === activeSession) transcriber = null
+                        VoiceFlowLog.warn(this, "Empty audio turn could not be closed cleanly; connection will reconnect on demand.")
+                    }
+                    audioFile?.delete()
+                    audioFile = null
+                    val shouldRotateAfterEmpty = rotateAfterCurrentTurn && keepOpen
+                    mainHandler.post {
+                        processing = false
+                        if (serviceStopping) return@post
+                        VoiceFlowLog.info(this, "No speech-like microphone audio detected; skipped Gemini transcription.")
+                        renderState("READY")
+                        when {
+                            shouldRotateAfterEmpty && activeSession != null && transcriber === activeSession ->
+                                rotateLiveSession(activeSession)
+                            keepOpen && transcriber?.isConnected != true -> warmConnection()
+                            keepOpen -> scheduleIdleClose()
                         }
                     }
-                )
+                    return@execute
+                }
+
+                val sourceFile = audioFile
+                    ?: throw IllegalStateException("Local audio backup is unavailable.")
+                val liveStreamFailed = activeRecorder?.liveStreamFailed == true
+                val rawText = if (liveStreamFailed || activeSession?.isConnected != true) {
+                    activeSession?.cancel()
+                    if (transcriber === activeSession) transcriber = null
+                    replayedFromLocalAudio = true
+                    VoiceFlowLog.warn(this, "Live audio stream was interrupted; retrying from the local WAV backup.")
+                    GeminiWavTranscriber.transcribe(sourceFile, outputMode)
+                } else {
+                    val liveSession = activeSession
+                        ?: throw IllegalStateException("Gemini Live session is unavailable.")
+                    try {
+                        liveSession.finish(keepSessionOpen = keepOpen)
+                    } catch (liveError: Exception) {
+                        liveSession.cancel()
+                        if (transcriber === liveSession) transcriber = null
+                        replayedFromLocalAudio = true
+                        VoiceFlowLog.warn(this, "Live transcript did not complete; retrying the saved audio in a fresh session.")
+                        GeminiWavTranscriber.transcribe(sourceFile, outputMode)
+                    }
+                }
+
+                if (rawText.isBlank()) {
+                    sourceFile.delete()
+                    audioFile = null
+                    if (transcriber === activeSession && activeSession?.isConnected != true) {
+                        transcriber = null
+                    }
+                    mainHandler.post {
+                        processing = false
+                        if (serviceStopping) return@post
+                        renderState("READY")
+                        if (keepOpen && transcriber?.isConnected != true) warmConnection()
+                        else if (keepOpen) scheduleIdleClose()
+                    }
+                    return@execute
+                }
+
+                val finalText = GeminiTranscriptFormatter.format(rawText, outputMode)
+                sourceFile.delete()
+                audioFile = null
+                if (!keepOpen || replayedFromLocalAudio) {
+                    if (transcriber === activeSession) transcriber = null
+                }
+                val shouldRotate = rotateAfterCurrentTurn && keepOpen && !replayedFromLocalAudio
                 mainHandler.post {
                     processing = false
-                    cancellationRequested = false
-                    mainHandler.removeCallbacks(progressTicker)
-                    if (closeWhenFinished) {
-                        finishAndStop()
-                        return@post
+                    if (serviceStopping) return@post
+                    val helper = VoiceFlowAccessibilityService.instance
+                    val insertedDirectly = helper?.insertTextIntoFocusedField(finalText) == true
+                    if (!ClipboardFallbackPolicy.shouldUseClipboard(insertedDirectly)) {
+                        renderState("DONE")
+                        VoiceFlowLog.info(this, "Transcript inserted directly; clipboard was left untouched.")
+                    } else {
+                        val pasted = fallbackClipboardPaste(finalText, helper)
+                        if (pasted) {
+                            renderState("DONE")
+                        } else {
+                            renderState("DONE")
+                        }
                     }
-                    lastTranscript = result.text
-                    startStopButton?.isEnabled = true
-                    startStopButton?.text = "🎙 Start"
-                    cancelButton?.isEnabled = false
-                    cancelButton?.text = "Cancel"
-                    pasteButton?.isEnabled = true
-                    progressBar?.progress = 100
-                    setClipboard(result.text)
-                    setStatus("Done in " + (result.elapsedMs / 1000.0) + "s. Text copied. Tap Paste.")
-                    tryAutoPaste()
+                    mainHandler.postDelayed({
+                        if (!recording && !processing && !connectionConnecting && overlayButton != null) {
+                            renderState("READY")
+                        }
+                    }, 900)
+
+                    when {
+                        shouldRotate && activeSession != null -> rotateLiveSession(activeSession)
+                        keepOpen && replayedFromLocalAudio -> warmConnection()
+                        keepOpen -> scheduleIdleClose()
+                    }
                 }
             } catch (error: Exception) {
+                audioFile?.delete()
+                activeSession?.cancel()
+                recorder = null
+                if (transcriber === activeSession) transcriber = null
                 mainHandler.post {
                     processing = false
-                    cancellationRequested = false
-                    mainHandler.removeCallbacks(progressTicker)
-                    if (closeWhenFinished) {
-                        finishAndStop()
-                        return@post
+                    if (!serviceStopping) {
+                        renderState("ERROR")
+                        VoiceFlowLog.error(this, "Gemini Live final transcription failed.", error)
+                        if (keepOpen) {
+                            mainHandler.postDelayed({
+                                if (!serviceStopping && !recording && !processing && transcriber?.isConnected != true) {
+                                    warmConnection()
+                                }
+                            }, 350)
+                        }
                     }
-                    startStopButton?.isEnabled = true
-                    startStopButton?.text = "🎙 Start"
-                    cancelButton?.isEnabled = false
-                    cancelButton?.text = "Cancel"
-                    pasteButton?.isEnabled = false
-                    val message = error.message ?: "Transcription failed."
-                    setStatus("ERROR: " + message)
-                    VoiceFlowLog.error(this, "Overlay transcription UI received failure.", error)
-                    Toast.makeText(this, "VoiceFlow: " + message, Toast.LENGTH_LONG).show()
                 }
             }
         }
     }
 
-    private fun cancelTranscription() {
-        if (!processing) return
-        cancellationRequested = true
-        cancelButton?.isEnabled = false
-        cancelButton?.text = "Stopping…"
-        setStatus("Cancellation requested. Waiting for the native engine to stop safely…")
-        VoiceFlowLog.warn(this, "User requested inference cancellation.")
-        WhisperEngine.cancelTranscription()
-    }
-
-    private fun tryAutoPaste() {
-        val service = VoiceFlowAccessibilityService.instance ?: return
-        val pasted = service.pasteIntoFocusedField()
-        if (pasted) {
-            pasteButton?.isEnabled = false
-            setStatus("Text pasted into the focused field.")
-        } else {
-            setStatus("Text copied. Tap Paste or use Samsung Keyboard's clipboard.")
-        }
-    }
-
-    private fun pasteTranscript() {
-        if (lastTranscript.isBlank()) {
-            setStatus("There is no transcript to paste yet.")
-            return
-        }
-        setClipboard(lastTranscript)
-        val service = VoiceFlowAccessibilityService.instance
-        if (service == null) {
-            setStatus("Copied to clipboard. Use Samsung Keyboard's clipboard/paste key.")
-            return
-        }
-        if (service.pasteIntoFocusedField()) {
-            pasteButton?.isEnabled = false
-            setStatus("Text pasted.")
-        } else {
-            setStatus("Clipboard ready, but this field refused automatic paste.")
-        }
-    }
-
-    private fun setClipboard(text: String) {
+    private fun fallbackClipboardPaste(
+        text: String,
+        helper: VoiceFlowAccessibilityService?
+    ): Boolean {
         val clipboard = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
         clipboard.setPrimaryClip(ClipData.newPlainText("Ajmat VoiceFlow", text))
-        VoiceFlowLog.info(this, "Transcript copied to clipboard; dictated content withheld from logs.")
+        VoiceFlowLog.info(this, "Clipboard fallback used; dictated content withheld from diagnostics.")
+        return helper?.pasteIntoFocusedField() == true
     }
 
-    private fun setStatus(message: String) {
-        statusView?.text = message
+    private fun renderState(state: String) {
+        val button = overlayButton ?: return
+        val (symbol, description, color) = when (state) {
+            "CONNECT" -> Triple("…", "Connecting to Gemini Live", 0xFFB7791F.toInt())
+            "HEARING" -> Triple("■", "Listening. Tap to finish dictation.", 0xFFB83232.toInt())
+            "FINAL" -> Triple("…", "Preparing transcript", 0xFFB7791F.toInt())
+            "DONE" -> Triple("✓", "Transcript inserted", 0xFF25845A.toInt())
+            "ERROR" -> Triple("!", "Connection or transcription error. Tap to retry.", 0xFFB83232.toInt())
+            else -> Triple("🎙", "Start VoiceFlow dictation", 0xFF263FBD.toInt())
+        }
+        button.text = symbol
+        button.contentDescription = description
+        button.background = circleBackground(color)
+        button.isEnabled = state != "FINAL"
     }
 
-    private fun stopEverything() {
-        if (processing) {
-            closeWhenFinished = true
-            setStatus("Stopping recognition before closing…")
-            cancelTranscription()
+    private fun circleBackground(color: Int) = GradientDrawable().apply {
+        shape = GradientDrawable.OVAL
+        setColor(color)
+        setStroke(dp(1), 0x55FFFFFF)
+    }
+
+    private fun cancelIdleClose() {
+        mainHandler.removeCallbacks(idleCloseRunnable)
+    }
+
+    private fun scheduleIdleClose() {
+        cancelIdleClose()
+        if (keepConnectionWarm() && transcriber?.isConnected == true) {
+            if (lastUserActivityAtMs == 0L) lastUserActivityAtMs = SystemClock.elapsedRealtime()
+            val idleForMs = (SystemClock.elapsedRealtime() - lastUserActivityAtMs).coerceAtLeast(0L)
+            val remainingMs = (GeminiConnectionIdlePolicy.IDLE_TIMEOUT_MS - idleForMs).coerceAtLeast(1L)
+            mainHandler.postDelayed(idleCloseRunnable, remainingMs)
+        }
+    }
+
+    private fun handleUnexpectedDisconnect(session: GeminiLiveTranscriber, reason: String) {
+        if (serviceStopping || connectionConnecting || transcriber !== session) return
+        VoiceFlowLog.warn(this, "Gemini Live socket disconnected: " + reason)
+        if (recording || processing) {
+            rotateAfterCurrentTurn = true
             return
         }
-        if (recording) {
-            recorder?.cancel()
-            recording = false
+
+        transcriber = null
+        session.cancel()
+        if (shouldMaintainLiveConnection()) {
+            scheduleReconnect(0L)
+        } else {
+            cancelReconnect()
+            renderState("READY")
         }
-        finishAndStop()
     }
 
-    private fun finishAndStop() {
-        mainHandler.removeCallbacks(progressTicker)
-        try {
-            if (overlayView != null) windowManager?.removeView(overlayView)
-        } catch (_: Exception) { }
-        overlayView = null
-        statusView = null
-        progressBar = null
-        startStopButton = null
-        cancelButton = null
-        pasteButton = null
-        processing = false
+    private fun handleGoAway(session: GeminiLiveTranscriber) {
+        if (serviceStopping || connectionConnecting || transcriber !== session) return
+        VoiceFlowLog.info(this, "Gemini Live sent GoAway; preparing a fresh Live connection.")
+        if (recording || processing) {
+            rotateAfterCurrentTurn = true
+        } else {
+            rotateLiveSession(session)
+        }
+    }
+
+    /**
+     * A dictation session has no conversational context to preserve between
+     * turns. Rotate with a fresh one-use token instead of reusing that token
+     * with sessionResumption, which is unreliable for ephemeral credentials.
+     */
+    private fun rotateLiveSession(previousSession: GeminiLiveTranscriber) {
+        if (serviceStopping || transcriber !== previousSession || connectionConnecting) return
+        if (recording || processing) {
+            rotateAfterCurrentTurn = true
+            return
+        }
+        cancelIdleClose()
+        cancelReconnect()
+        connectionConnecting = true
+        val attempt = ++connectionGeneration
+        val language = getSharedPreferences("voiceflow", Context.MODE_PRIVATE)
+            .getString("language", "auto") ?: "auto"
+        VoiceFlowLog.info(this, "Opening a fresh Gemini Live session before the current socket expires.")
+
+        worker.execute {
+            var replacement: GeminiLiveTranscriber? = null
+            try {
+                val connectedReplacement = createLiveTranscriber(language)
+                replacement = connectedReplacement
+                val connectStartedAtMs = SystemClock.elapsedRealtime()
+                connectedReplacement.connect()
+                VoiceFlowLog.info(this, "Gemini Live rotation setup completed in " +
+                    (SystemClock.elapsedRealtime() - connectStartedAtMs) + "ms.")
+                if (serviceStopping || attempt != connectionGeneration) {
+                    connectedReplacement.cancel()
+                    return@execute
+                }
+                transcriber = connectedReplacement
+                previousSession.cancel()
+                mainHandler.post {
+                    if (attempt != connectionGeneration) return@post
+                    connectionConnecting = false
+                    if (serviceStopping) return@post
+                    if (!connectedReplacement.isConnected) {
+                        handleUnexpectedDisconnect(connectedReplacement, "Socket closed immediately after rotation.")
+                        return@post
+                    }
+                    rotateAfterCurrentTurn = false
+                    reconnectAttempt = 0
+                    VoiceFlowLog.info(this, "Gemini Live connection rotated successfully.")
+                    if (pendingStartRequested) {
+                        pendingStartRequested = false
+                        beginRecordingWithSession(connectedReplacement)
+                    } else {
+                        renderState("READY")
+                        scheduleIdleClose()
+                    }
+                }
+            } catch (error: Exception) {
+                replacement?.cancel()
+                mainHandler.post {
+                    if (attempt != connectionGeneration) return@post
+                    connectionConnecting = false
+                    if (transcriber === previousSession) transcriber = null
+                    previousSession.cancel()
+                    rotateAfterCurrentTurn = false
+                    if (!serviceStopping) {
+                        VoiceFlowLog.error(this, "Gemini Live rotation failed; automatic reconnect scheduled.", error)
+                        scheduleReconnect()
+                    }
+                }
+            }
+        }
+    }
+
+    private fun shouldMaintainLiveConnection(): Boolean {
+        if (lastUserActivityAtMs == 0L) lastUserActivityAtMs = SystemClock.elapsedRealtime()
+        val idleForMs = (SystemClock.elapsedRealtime() - lastUserActivityAtMs).coerceAtLeast(0L)
+        return GeminiConnectionRecoveryPolicy.shouldReconnect(keepConnectionWarm(), idleForMs)
+    }
+
+    private fun cancelReconnect() {
+        mainHandler.removeCallbacks(reconnectRunnable)
+    }
+
+    private fun scheduleReconnect(delayMs: Long? = null) {
+        cancelReconnect()
+        if (!shouldMaintainLiveConnection()) return
+        val delay = delayMs ?: GeminiConnectionRecoveryPolicy.retryDelayMs(reconnectAttempt)
+        if (delayMs == null) reconnectAttempt = (reconnectAttempt + 1).coerceAtMost(5)
+        VoiceFlowLog.info(this, "Scheduling Gemini Live reconnect in " + delay + "ms.")
+        mainHandler.postDelayed(reconnectRunnable, delay)
+    }
+
+    private fun closeLiveSession() {
+        cancelIdleClose()
+        cancelReconnect()
+        connectionGeneration += 1
+        try { transcriber?.cancel() } catch (_: Exception) { }
+        transcriber = null
+        connectionConnecting = false
+        pendingStartRequested = false
+        rotateAfterCurrentTurn = false
+        reconnectAttempt = 0
+        lastUserActivityAtMs = 0L
+    }
+
+    private fun keepConnectionWarm(): Boolean =
+        getSharedPreferences("voiceflow", Context.MODE_PRIVATE)
+            .getBoolean("keep_connection_warm", true)
+
+    private fun stopEverything(startId: Int? = null) {
+        serviceStopping = true
+        pendingStartRequested = false
         recording = false
-        cancellationRequested = false
+        processing = false
+        try { recorder?.cancel() } catch (_: Exception) { }
         recorder = null
+        closeLiveSession()
+        finishAndStop(startId)
+    }
+
+    private fun finishAndStop(startId: Int? = null) {
+        serviceStopping = true
+        getSharedPreferences("voiceflow", Context.MODE_PRIVATE)
+            .edit().putBoolean("overlay_enabled", false).apply()
+        try { recorder?.cancel() } catch (_: Exception) { }
+        recorder = null
+        closeLiveSession()
+        recording = false
+        processing = false
+        hideOverlay()
         stopForeground(STOP_FOREGROUND_REMOVE)
-        stopSelf()
-        VoiceFlowLog.info(this, "Floating voice panel closed.")
+        if (startId != null) stopSelf(startId) else stopSelf()
+        VoiceFlowLog.info(this, "Gemini Live floating service stopped.")
     }
 
     private fun createNotificationChannel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val manager = getSystemService(NotificationManager::class.java)
-            manager.createNotificationChannel(
+            getSystemService(NotificationManager::class.java).createNotificationChannel(
                 NotificationChannel(CHANNEL_ID, "VoiceFlow microphone", NotificationManager.IMPORTANCE_LOW)
             )
         }
@@ -436,11 +791,15 @@ class VoiceFlowOverlayService : Service() {
 
     private fun buildNotification(): Notification {
         val openApp = PendingIntent.getActivity(
-            this, 1, Intent(this, MainActivity::class.java),
+            this,
+            1,
+            Intent(this, MainActivity::class.java),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
         val stopService = PendingIntent.getService(
-            this, 2, Intent(this, VoiceFlowOverlayService::class.java).setAction(ACTION_STOP),
+            this,
+            2,
+            Intent(this, VoiceFlowOverlayService::class.java).setAction(ACTION_STOP),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
         val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -449,33 +808,46 @@ class VoiceFlowOverlayService : Service() {
             @Suppress("DEPRECATION")
             Notification.Builder(this)
         }
-        return builder
-            .setSmallIcon(android.R.drawable.ic_btn_speak_now)
-            .setContentTitle("Ajmat VoiceFlow is ready")
-            .setContentText("Floating voice typing is active. Tap Stop to close.")
+        return builder.setSmallIcon(android.R.drawable.ic_btn_speak_now)
+            .setContentTitle("Ajmat VoiceFlow is ON")
+            .setContentText("Tap the floating mic to start and stop dictation.")
             .setContentIntent(openApp)
             .setOngoing(true)
-            .addAction(Notification.Action.Builder(android.R.drawable.ic_media_pause, "Stop", stopService).build())
+            .addAction(
+                Notification.Action.Builder(
+                    android.R.drawable.ic_media_pause,
+                    "Turn off",
+                    stopService
+                ).build()
+            )
             .build()
     }
-
-    private fun weighted(weight: Float) =
-        LinearLayout.LayoutParams(0, dp(44), weight).apply {
-            setMargins(dp(2), 0, dp(2), 0)
-        }
 
     private fun dp(value: Int): Int =
         (value * resources.displayMetrics.density).toInt()
 
     override fun onBind(intent: Intent?): IBinder? = null
 
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        VoiceFlowLog.info(this, "App task removed; stopping VoiceFlow overlay and microphone service.")
+        getSharedPreferences("voiceflow", Context.MODE_PRIVATE)
+            .edit().putBoolean("overlay_enabled", false).apply()
+        stopEverything()
+        super.onTaskRemoved(rootIntent)
+    }
+
     override fun onDestroy() {
-        mainHandler.removeCallbacks(progressTicker)
-        if (recording) recorder?.cancel()
-        if (processing) WhisperEngine.cancelTranscription()
+        serviceStopping = true
+        if (activeInstance === this) activeInstance = null
+        mainHandler.removeCallbacksAndMessages(null)
+        try { recorder?.cancel() } catch (_: Exception) { }
+        recorder = null
+        closeLiveSession()
         worker.shutdownNow()
-        try { if (overlayView != null) windowManager?.removeView(overlayView) } catch (_: Exception) { }
-        overlayView = null
+        hideOverlay()
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        windowManager = null
+        VoiceFlowLog.info(this, "Gemini Live floating service destroyed; overlay callbacks cleared.")
         super.onDestroy()
     }
 }
