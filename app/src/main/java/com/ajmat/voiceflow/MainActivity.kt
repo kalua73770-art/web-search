@@ -20,7 +20,6 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.Spinner
 import android.widget.TextView
-import android.widget.Toast
 import com.ajmat.voiceflow.logging.VoiceFlowLog
 import com.ajmat.voiceflow.overlay.VoiceFlowOverlayService
 import com.ajmat.voiceflow.speech.VoiceFlowEndpoints
@@ -216,7 +215,6 @@ class MainActivity : Activity() {
                         VoiceFlowLog.read(this@MainActivity)
                     )
                 )
-                Toast.makeText(this@MainActivity, "Logs copied.", Toast.LENGTH_SHORT).show()
             }
         })
         content.addView(button("Clear diagnostic logs").apply {
@@ -227,7 +225,6 @@ class MainActivity : Activity() {
                     .setNegativeButton("Cancel", null)
                     .setPositiveButton("Clear") { _, _ ->
                         VoiceFlowLog.clear(this@MainActivity)
-                        Toast.makeText(this@MainActivity, "Logs cleared.", Toast.LENGTH_SHORT).show()
                     }
                     .show()
             }
@@ -269,12 +266,10 @@ class MainActivity : Activity() {
     private fun startOverlay() {
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 7001)
-            Toast.makeText(this, "Allow microphone permission, then tap TURN VOICEFLOW ON again.", Toast.LENGTH_LONG).show()
             return
         }
         if (!Settings.canDrawOverlays(this)) {
             openOverlayPermissionSettings()
-            Toast.makeText(this, "Allow Display over other apps, then tap TURN VOICEFLOW ON again.", Toast.LENGTH_LONG).show()
             return
         }
         preferences.edit().putBoolean("overlay_enabled", true).apply()
@@ -282,10 +277,8 @@ class MainActivity : Activity() {
             val intent = Intent(this, VoiceFlowOverlayService::class.java)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) startForegroundService(intent) else startService(intent)
             VoiceFlowLog.info(this, "User enabled VoiceFlow and requested the persistent Gemini connection.")
-            Toast.makeText(this, "VoiceFlow is ON. Open any text field to use the mic.", Toast.LENGTH_SHORT).show()
         } catch (error: Exception) {
             VoiceFlowLog.error(this, "Unable to start VoiceFlow.", error)
-            Toast.makeText(this, error.message ?: "Could not start VoiceFlow.", Toast.LENGTH_LONG).show()
         }
     }
 
@@ -336,11 +329,6 @@ class MainActivity : Activity() {
             )
         } catch (error: Exception) {
             VoiceFlowLog.error(this, "Could not open overlay permission settings.", error)
-            Toast.makeText(
-                this,
-                "Open Settings > Apps > Special access > Display over other apps.",
-                Toast.LENGTH_LONG
-            ).show()
         }
     }
 
