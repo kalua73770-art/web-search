@@ -324,6 +324,31 @@ class GeminiLiveTranscriber(
 
     /** Ends an empty/silent turn without waiting for an impossible transcript. */
     @Synchronized
+    /**
+     * Replays a local WAV backup without flooding OkHttp's send queue.
+     * Healthy uplinks drain immediately; slow uplinks apply backpressure.
+     */
+    @Throws(IOException::class)
+    fun sendBufferedPcmChunk(pcm16: ByteArray) {
+        val deadline = SystemClock.elapsedRealtime() + 15_000L
+        while (true) {
+            failure.get()?.let { throw IOException(it) }
+            val activeSocket = socket ?: throw IOException("Gemini Live session is not connected.")
+            if (!connected || closed) throw IOException("Gemini Live session is not ready.")
+            if (activeSocket.queueSize() <= 512_000L) break
+            if (SystemClock.elapsedRealtime() >= deadline) {
+                throw IOException("Network could not drain the buffered audio queue.")
+            }
+            try {
+                Thread.sleep(20L)
+            } catch (interrupted: InterruptedException) {
+                Thread.currentThread().interrupt()
+                throw IOException("Buffered audio replay was interrupted.", interrupted)
+            }
+        }
+        sendPcmChunk(pcm16)
+    }
+
     @Throws(IOException::class)
     fun finishEmptyTurn() {
         val activeSocket = socket ?: throw IOException("Gemini Live session is not connected.")
@@ -518,7 +543,7 @@ object GeminiWavTranscriber {
                     val count = input.read(buffer)
                     if (count < 0) break
                     if (count > 0) {
-                        session.sendPcmChunk(if (count == buffer.size) buffer else buffer.copyOf(count))
+                        session.sendBufferedPcmChunk(if (count == buffer.size) buffer else buffer.copyOf(count))
                     }
                 }
             }
