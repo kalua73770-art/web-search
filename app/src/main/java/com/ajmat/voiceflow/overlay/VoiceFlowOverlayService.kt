@@ -246,6 +246,7 @@ class VoiceFlowOverlayService : Service() {
 
     private fun startRecording() {
         if (recording || processing) return
+        cancelReconnect()
         if (connectionConnecting) {
             pendingStartRequested = true
             renderState("CONNECT")
@@ -363,6 +364,7 @@ class VoiceFlowOverlayService : Service() {
         if (serviceStopping || recording || processing) return
         cancelIdleClose()
         lastUserActivityAtMs = SystemClock.elapsedRealtime()
+        lastUserActivityAtMs = SystemClock.elapsedRealtime()
         if (!session.isConnected) {
             transcriber = null
             pendingStartRequested = true
@@ -446,7 +448,7 @@ class VoiceFlowOverlayService : Service() {
                     }
                     audioFile?.delete()
                     audioFile = null
-                    val shouldResumeAfterEmpty = resumeAfterCurrentTurn && keepOpen
+                    val shouldRotateAfterEmpty = rotateAfterCurrentTurn && keepOpen
                     mainHandler.post {
                         processing = false
                         if (serviceStopping) return@post
@@ -454,7 +456,7 @@ class VoiceFlowOverlayService : Service() {
                         renderState("READY")
                         Toast.makeText(this, "No speech detected.", Toast.LENGTH_SHORT).show()
                         when {
-                            shouldResumeAfterEmpty && activeSession != null -> resumeLiveSession(activeSession)
+                            shouldRotateAfterEmpty && activeSession != null -> rotateLiveSession(activeSession)
                             keepOpen && transcriber?.isConnected != true -> warmConnection()
                             keepOpen -> scheduleIdleClose()
                         }
@@ -508,7 +510,7 @@ class VoiceFlowOverlayService : Service() {
                 if (!keepOpen || replayedFromLocalAudio) {
                     if (transcriber === activeSession) transcriber = null
                 }
-                val shouldResume = resumeAfterCurrentTurn && keepOpen && !replayedFromLocalAudio
+                val shouldRotate = rotateAfterCurrentTurn && keepOpen && !replayedFromLocalAudio
                 mainHandler.post {
                     processing = false
                     if (serviceStopping) return@post
@@ -517,12 +519,10 @@ class VoiceFlowOverlayService : Service() {
                     if (!ClipboardFallbackPolicy.shouldUseClipboard(insertedDirectly)) {
                         renderState("DONE")
                         VoiceFlowLog.info(this, "Transcript inserted directly; clipboard was left untouched.")
-                        Toast.makeText(this, "Text inserted.", Toast.LENGTH_SHORT).show()
                     } else {
                         val pasted = fallbackClipboardPaste(finalText, helper)
                         if (pasted) {
                             renderState("DONE")
-                            Toast.makeText(this, "Text pasted using clipboard fallback.", Toast.LENGTH_SHORT).show()
                         } else {
                             renderState("DONE")
                             Toast.makeText(this, "Text copied. Paste it in the text field.", Toast.LENGTH_LONG).show()
@@ -535,7 +535,7 @@ class VoiceFlowOverlayService : Service() {
                     }, 900)
 
                     when {
-                        shouldResume && activeSession != null -> resumeLiveSession(activeSession)
+                        shouldRotate && activeSession != null -> rotateLiveSession(activeSession)
                         keepOpen && replayedFromLocalAudio -> warmConnection()
                         keepOpen -> scheduleIdleClose()
                     }
@@ -725,12 +725,14 @@ class VoiceFlowOverlayService : Service() {
 
     private fun closeLiveSession() {
         cancelIdleClose()
+        cancelReconnect()
         connectionGeneration += 1
         try { transcriber?.cancel() } catch (_: Exception) { }
         transcriber = null
         connectionConnecting = false
         pendingStartRequested = false
-        resumeAfterCurrentTurn = false
+        rotateAfterCurrentTurn = false
+        reconnectAttempt = 0
         lastUserActivityAtMs = 0L
     }
 
