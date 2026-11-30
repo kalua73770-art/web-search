@@ -24,7 +24,6 @@ import android.view.Gravity
 import android.view.MotionEvent
 import android.view.WindowManager
 import android.widget.Button
-import android.widget.Toast
 import com.ajmat.voiceflow.MainActivity
 import com.ajmat.voiceflow.accessibility.VoiceFlowAccessibilityService
 import com.ajmat.voiceflow.audio.AudioRecorder
@@ -110,10 +109,17 @@ class VoiceFlowOverlayService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        val preferences = getSharedPreferences("voiceflow", Context.MODE_PRIVATE)
         if (intent?.action == ACTION_STOP) {
-            getSharedPreferences("voiceflow", Context.MODE_PRIVATE)
-                .edit().putBoolean("overlay_enabled", false).apply()
-            stopEverything()
+            preferences.edit().putBoolean("overlay_enabled", false).apply()
+            stopEverything(startId)
+            return START_NOT_STICKY
+        }
+
+        val enabled = preferences.getBoolean("overlay_enabled", false)
+        if (!VoiceFlowServiceStartPolicy.shouldStart(intent?.action, ACTION_STOP, enabled)) {
+            VoiceFlowLog.info(this, "Ignoring service start because VoiceFlow is disabled.")
+            finishAndStop(startId)
             return START_NOT_STICKY
         }
 
@@ -129,14 +135,13 @@ class VoiceFlowOverlayService : Service() {
             }
         } catch (error: Exception) {
             VoiceFlowLog.error(this, "Could not start microphone foreground service.", error)
-            Toast.makeText(this, "Open VoiceFlow and allow microphone access.", Toast.LENGTH_LONG).show()
-            stopSelf()
+            finishAndStop(startId)
             return START_NOT_STICKY
         }
 
         if (!Settings.canDrawOverlays(this)) {
-            Toast.makeText(this, "Allow Display over other apps for Ajmat VoiceFlow.", Toast.LENGTH_LONG).show()
-            finishAndStop()
+            VoiceFlowLog.warn(this, "Overlay permission is missing; VoiceFlow service will stop.")
+            finishAndStop(startId)
             return START_NOT_STICKY
         }
 
@@ -368,11 +373,6 @@ class VoiceFlowOverlayService : Service() {
                         pendingStartRequested = false
                         renderState("ERROR")
                         VoiceFlowLog.error(this, "Could not prepare the Gemini Live connection.", error)
-                        Toast.makeText(
-                            this,
-                            "VoiceFlow: " + (error.message ?: "Gemini connection failed"),
-                            Toast.LENGTH_LONG
-                        ).show()
                     }
                 }
             }
@@ -423,11 +423,6 @@ class VoiceFlowOverlayService : Service() {
                     if (!serviceStopping) {
                         renderState("ERROR")
                         VoiceFlowLog.error(this, "Could not start microphone capture.", error)
-                        Toast.makeText(
-                            this,
-                            "VoiceFlow: " + (error.message ?: "Microphone could not start"),
-                            Toast.LENGTH_LONG
-                        ).show()
                     }
                 }
             }
@@ -473,7 +468,6 @@ class VoiceFlowOverlayService : Service() {
                         if (serviceStopping) return@post
                         VoiceFlowLog.info(this, "No speech-like microphone audio detected; skipped Gemini transcription.")
                         renderState("READY")
-                        Toast.makeText(this, "No speech detected.", Toast.LENGTH_SHORT).show()
                         when {
                             shouldRotateAfterEmpty && activeSession != null && transcriber === activeSession ->
                                 rotateLiveSession(activeSession)
@@ -517,7 +511,6 @@ class VoiceFlowOverlayService : Service() {
                         processing = false
                         if (serviceStopping) return@post
                         renderState("READY")
-                        Toast.makeText(this, "No speech was recognized. Try again.", Toast.LENGTH_SHORT).show()
                         if (keepOpen && transcriber?.isConnected != true) warmConnection()
                         else if (keepOpen) scheduleIdleClose()
                     }
@@ -545,7 +538,6 @@ class VoiceFlowOverlayService : Service() {
                             renderState("DONE")
                         } else {
                             renderState("DONE")
-                            Toast.makeText(this, "Text copied. Paste it in the text field.", Toast.LENGTH_LONG).show()
                         }
                     }
                     mainHandler.postDelayed({
@@ -570,11 +562,6 @@ class VoiceFlowOverlayService : Service() {
                     if (!serviceStopping) {
                         renderState("ERROR")
                         VoiceFlowLog.error(this, "Gemini Live final transcription failed.", error)
-                        Toast.makeText(
-                            this,
-                            "VoiceFlow: " + (error.message ?: "Transcription failed"),
-                            Toast.LENGTH_LONG
-                        ).show()
                         if (keepOpen) {
                             mainHandler.postDelayed({
                                 if (!serviceStopping && !recording && !processing && transcriber?.isConnected != true) {
@@ -768,7 +755,7 @@ class VoiceFlowOverlayService : Service() {
         getSharedPreferences("voiceflow", Context.MODE_PRIVATE)
             .getBoolean("keep_connection_warm", true)
 
-    private fun stopEverything() {
+    private fun stopEverything(startId: Int? = null) {
         serviceStopping = true
         pendingStartRequested = false
         recording = false
@@ -776,10 +763,10 @@ class VoiceFlowOverlayService : Service() {
         try { recorder?.cancel() } catch (_: Exception) { }
         recorder = null
         closeLiveSession()
-        finishAndStop()
+        finishAndStop(startId)
     }
 
-    private fun finishAndStop() {
+    private fun finishAndStop(startId: Int? = null) {
         serviceStopping = true
         getSharedPreferences("voiceflow", Context.MODE_PRIVATE)
             .edit().putBoolean("overlay_enabled", false).apply()
@@ -790,7 +777,7 @@ class VoiceFlowOverlayService : Service() {
         processing = false
         hideOverlay()
         stopForeground(STOP_FOREGROUND_REMOVE)
-        stopSelf()
+        if (startId != null) stopSelf(startId) else stopSelf()
         VoiceFlowLog.info(this, "Gemini Live floating service stopped.")
     }
 
@@ -841,16 +828,26 @@ class VoiceFlowOverlayService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
 
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        VoiceFlowLog.info(this, "App task removed; stopping VoiceFlow overlay and microphone service.")
+        getSharedPreferences("voiceflow", Context.MODE_PRIVATE)
+            .edit().putBoolean("overlay_enabled", false).apply()
+        stopEverything()
+        super.onTaskRemoved(rootIntent)
+    }
+
     override fun onDestroy() {
         serviceStopping = true
         if (activeInstance === this) activeInstance = null
+        mainHandler.removeCallbacksAndMessages(null)
         try { recorder?.cancel() } catch (_: Exception) { }
         recorder = null
-        try { transcriber?.cancel() } catch (_: Exception) { }
-        transcriber = null
+        closeLiveSession()
         worker.shutdownNow()
-        try { overlayButton?.let { windowManager?.removeView(it) } } catch (_: Exception) { }
-        overlayButton = null
+        hideOverlay()
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        windowManager = null
+        VoiceFlowLog.info(this, "Gemini Live floating service destroyed; overlay callbacks cleared.")
         super.onDestroy()
     }
 }
