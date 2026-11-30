@@ -313,25 +313,27 @@ class VoiceFlowOverlayService : Service() {
         worker.execute {
             var newSession: GeminiLiveTranscriber? = null
             try {
-                newSession = createLiveTranscriber(language)
-                newSession.connect()
+                val connectedSession = createLiveTranscriber(language)
+                newSession = connectedSession
+                connectedSession.connect()
                 if (serviceStopping || attempt != connectionGeneration) {
-                    newSession.cancel()
+                    connectedSession.cancel()
                     return@execute
                 }
                 val previousSession = transcriber
-                transcriber = newSession
-                if (previousSession !== newSession) previousSession?.cancel()
+                transcriber = connectedSession
+                if (previousSession !== connectedSession) previousSession?.cancel()
                 mainHandler.post {
                     if (attempt != connectionGeneration) return@post
                     connectionConnecting = false
                     if (serviceStopping) return@post
                     reconnectAttempt = 0
+                    rotateAfterCurrentTurn = false
                     VoiceFlowLog.info(this, "Gemini Live warm connection ready for tap-to-talk.")
                     scheduleIdleClose()
                     if (pendingStartRequested) {
                         pendingStartRequested = false
-                        beginRecordingWithSession(newSession)
+                        beginRecordingWithSession(connectedSession)
                     } else {
                         renderState("READY")
                     }
@@ -664,13 +666,14 @@ class VoiceFlowOverlayService : Service() {
         worker.execute {
             var replacement: GeminiLiveTranscriber? = null
             try {
-                replacement = createLiveTranscriber(language)
-                replacement.connect()
+                val connectedReplacement = createLiveTranscriber(language)
+                replacement = connectedReplacement
+                connectedReplacement.connect()
                 if (serviceStopping || attempt != connectionGeneration) {
-                    replacement.cancel()
+                    connectedReplacement.cancel()
                     return@execute
                 }
-                transcriber = replacement
+                transcriber = connectedReplacement
                 previousSession.cancel()
                 mainHandler.post {
                     if (attempt != connectionGeneration) return@post
@@ -681,7 +684,7 @@ class VoiceFlowOverlayService : Service() {
                     VoiceFlowLog.info(this, "Gemini Live connection rotated successfully.")
                     if (pendingStartRequested) {
                         pendingStartRequested = false
-                        beginRecordingWithSession(replacement)
+                        beginRecordingWithSession(connectedReplacement)
                     } else {
                         renderState("READY")
                         scheduleIdleClose()
