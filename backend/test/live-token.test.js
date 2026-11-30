@@ -7,22 +7,22 @@ const {
   GEMINI_TOKEN_URL,
 } = require("../../api/live-token");
 
-test("creates a one-use ephemeral token without pre-binding the Live setup", () => {
+test("creates a one-use ephemeral token that authorizes session resumption", () => {
   assert.equal(GEMINI_TOKEN_URL, "https://generativelanguage.googleapis.com/v1alpha/auth_tokens");
   const payload = buildGoogleTokenPayload("auto", 0);
   assert.equal(payload.uses, 1);
   assert.equal(payload.newSessionExpireTime, "1970-01-01T00:01:00.000Z");
-  assert.equal(payload.expireTime, "1970-01-01T00:15:00.000Z");
+  assert.equal(payload.expireTime, "1970-01-01T12:00:00.000Z");
+  assert.equal(payload.liveConnectConstraints.model, "models/gemini-3.5-transcribe-live");
+  assert.deepEqual(payload.liveConnectConstraints.config.sessionResumption, {});
   assert.equal("bidiGenerateContentSetup" in payload, false);
-  assert.equal("liveConnectConstraints" in payload, false);
 });
 
-test("uses plain short-lived tokens for Hindi, English and auto-detect sessions", () => {
+test("authorizes resumption for Hindi, English and auto-detect sessions", () => {
   for (const language of ["auto", "hi", "en"]) {
     const payload = buildGoogleTokenPayload(language, 0);
     assert.equal(payload.uses, 1);
-    assert.equal("bidiGenerateContentSetup" in payload, false);
-    assert.equal("liveConnectConstraints" in payload, false);
+    assert.deepEqual(payload.liveConnectConstraints.config.sessionResumption, {});
   }
 });
 
