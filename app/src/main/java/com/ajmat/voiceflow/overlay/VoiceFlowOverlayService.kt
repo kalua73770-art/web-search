@@ -70,8 +70,17 @@ class VoiceFlowOverlayService : Service() {
     @Volatile private var connectionGeneration = 0
     @Volatile private var pendingStartRequested = false
     @Volatile private var serviceStopping = false
-    @Volatile private var resumeAfterCurrentTurn = false
+    @Volatile private var rotateAfterCurrentTurn = false
     @Volatile private var lastUserActivityAtMs = 0L
+    @Volatile private var reconnectAttempt = 0
+
+    private val reconnectRunnable = Runnable {
+        if (serviceStopping || recording || processing || connectionConnecting) return@Runnable
+        if (shouldMaintainLiveConnection()) {
+            VoiceFlowLog.info(this, "Retrying the Gemini Live connection after a socket disconnect.")
+            warmConnection()
+        }
+    }
 
     private val idleCloseRunnable = Runnable {
         if (serviceStopping || !keepConnectionWarm()) return@Runnable
@@ -258,8 +267,30 @@ class VoiceFlowOverlayService : Service() {
      * Establishes one Live connection when VoiceFlow is enabled. The same
      * WebSocket is reused for successive tap-to-talk turns until Google closes it.
      */
+    private fun createLiveTranscriber(language: String): GeminiLiveTranscriber {
+        lateinit var session: GeminiLiveTranscriber
+        session = GeminiLiveTranscriber(
+            language = language,
+            onPartialTranscript = {
+                mainHandler.post {
+                    if (recording) renderState("HEARING")
+                }
+            },
+            onGoAway = {
+                mainHandler.post { handleGoAway(session) }
+            },
+            onDisconnected = { reason ->
+                mainHandler.post { handleUnexpectedDisconnect(session, reason) }
+            }
+        )
+        return session
+    }
+
     private fun warmConnection() {
-        if (serviceStopping || connectionConnecting) return
+        if (serviceStopping) return
+        if (lastUserActivityAtMs == 0L) lastUserActivityAtMs = SystemClock.elapsedRealtime()
+        cancelReconnect()
+        if (connectionConnecting) return
         val existing = transcriber
         if (existing?.isConnected == true) {
             scheduleIdleClose()
@@ -274,53 +305,47 @@ class VoiceFlowOverlayService : Service() {
 
         connectionConnecting = true
         val attempt = ++connectionGeneration
-        renderState("CONNECT")
         val language = getSharedPreferences("voiceflow", Context.MODE_PRIVATE)
             .getString("language", "auto") ?: "auto"
         VoiceFlowLog.info(this, "Opening persistent Gemini Live connection; language=" + language + ".")
 
         worker.execute {
-            var failedSession: GeminiLiveTranscriber? = null
+            var newSession: GeminiLiveTranscriber? = null
             try {
-                lateinit var session: GeminiLiveTranscriber
-                session = GeminiLiveTranscriber(
-                    language = language,
-                    onPartialTranscript = {
-                        mainHandler.post {
-                            if (recording) renderState("HEARING")
-                        }
-                    },
-                    onGoAway = {
-                        mainHandler.post { handleGoAway(session) }
-                    }
-                )
-                failedSession = session
-                session.connect()
+                newSession = createLiveTranscriber(language)
+                newSession.connect()
                 if (serviceStopping || attempt != connectionGeneration) {
-                    session.cancel()
+                    newSession.cancel()
                     return@execute
                 }
-                transcriber = session
+                val previousSession = transcriber
+                transcriber = newSession
+                if (previousSession !== newSession) previousSession?.cancel()
                 mainHandler.post {
                     if (attempt != connectionGeneration) return@post
                     connectionConnecting = false
                     if (serviceStopping) return@post
+                    reconnectAttempt = 0
                     VoiceFlowLog.info(this, "Gemini Live warm connection ready for tap-to-talk.")
                     scheduleIdleClose()
                     if (pendingStartRequested) {
                         pendingStartRequested = false
-                        beginRecordingWithSession(session)
+                        beginRecordingWithSession(newSession)
                     } else {
                         renderState("READY")
                     }
                 }
             } catch (error: Exception) {
-                failedSession?.cancel()
+                newSession?.cancel()
                 mainHandler.post {
                     if (attempt != connectionGeneration) return@post
                     connectionConnecting = false
-                    pendingStartRequested = false
-                    if (!serviceStopping) {
+                    if (!serviceStopping && shouldMaintainLiveConnection()) {
+                        renderState(if (pendingStartRequested) "CONNECT" else "READY")
+                        VoiceFlowLog.error(this, "Could not prepare the Gemini Live connection; automatic retry scheduled.", error)
+                        scheduleReconnect()
+                    } else if (!serviceStopping) {
+                        pendingStartRequested = false
                         renderState("ERROR")
                         VoiceFlowLog.error(this, "Could not prepare the Gemini Live connection.", error)
                         Toast.makeText(
