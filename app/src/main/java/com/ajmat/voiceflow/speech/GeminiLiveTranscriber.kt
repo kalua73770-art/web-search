@@ -167,6 +167,11 @@ class GeminiLiveTranscriber(
                     connectionStage.set("websocket_closing_before_setup")
                     failure.compareAndSet(null, GeminiLiveConnectionErrors.closedBeforeSetup(code, reason))
                     latch.countDown()
+                } else {
+                    notifyUnexpectedDisconnect(
+                        generation,
+                        "Gemini Live server is closing (code " + code + "). " + reason
+                    )
                 }
                 webSocket.close(code, reason)
             }
