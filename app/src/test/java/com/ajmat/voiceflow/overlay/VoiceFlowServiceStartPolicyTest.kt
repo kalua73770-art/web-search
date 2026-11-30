@@ -33,4 +33,32 @@ class VoiceFlowServiceStartPolicyTest {
         assertTrue(VoiceFlowServiceStartPolicy.shouldStart("RECONNECT", "STOP", true))
         assertFalse(VoiceFlowServiceStartPolicy.shouldStart("RECONNECT", "STOP", false))
     }
+
+    @Test
+    fun onlyANewUserRequestedProcessStopClearsPersistedEnabledState() {
+        assertTrue(
+            VoiceFlowServiceStartPolicy.shouldClearOverlayEnabledAfterExit(
+                exitReason = 10,
+                userRequestedStopReason = 10,
+                exitTimestampMs = 5_000L,
+                handledExitTimestampMs = 4_000L
+            )
+        )
+        assertFalse(
+            VoiceFlowServiceStartPolicy.shouldClearOverlayEnabledAfterExit(
+                exitReason = 6,
+                userRequestedStopReason = 10,
+                exitTimestampMs = 5_000L,
+                handledExitTimestampMs = 4_000L
+            )
+        )
+        assertFalse(
+            VoiceFlowServiceStartPolicy.shouldClearOverlayEnabledAfterExit(
+                exitReason = 10,
+                userRequestedStopReason = 10,
+                exitTimestampMs = 4_000L,
+                handledExitTimestampMs = 4_000L
+            )
+        )
+    }
 }
