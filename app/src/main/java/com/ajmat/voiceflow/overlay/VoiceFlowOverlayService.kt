@@ -83,11 +83,13 @@ class VoiceFlowOverlayService : Service() {
         }
     }
 
-    private val idleCloseRunnable = Runnable {
-        if (serviceStopping || !keepConnectionWarm()) return@Runnable
+    private val idleCloseRunnable: Runnable = Runnable { handleIdleClose() }
+
+    private fun handleIdleClose() {
+        if (serviceStopping || !keepConnectionWarm()) return
         if (recording || processing) {
             mainHandler.postDelayed(idleCloseRunnable, 1_000L)
-            return@Runnable
+            return
         }
         val idleForMs = if (lastUserActivityAtMs == 0L) GeminiConnectionIdlePolicy.IDLE_TIMEOUT_MS
             else (SystemClock.elapsedRealtime() - lastUserActivityAtMs).coerceAtLeast(0L)
