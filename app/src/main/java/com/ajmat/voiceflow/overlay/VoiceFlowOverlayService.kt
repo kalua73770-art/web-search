@@ -75,7 +75,7 @@ class VoiceFlowOverlayService : Service() {
     @Volatile private var lastUserActivityAtMs = 0L
     @Volatile private var reconnectAttempt = 0
 
-    private val reconnectRunnable = Runnable {
+    private val reconnectRunnable: Runnable = Runnable {
         if (serviceStopping || recording || processing || connectionConnecting) return@Runnable
         if (shouldMaintainLiveConnection()) {
             VoiceFlowLog.info(this, "Retrying the Gemini Live connection after a socket disconnect.")
