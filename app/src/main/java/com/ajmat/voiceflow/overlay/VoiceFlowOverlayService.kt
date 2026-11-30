@@ -28,8 +28,10 @@ import com.ajmat.voiceflow.MainActivity
 import com.ajmat.voiceflow.accessibility.VoiceFlowAccessibilityService
 import com.ajmat.voiceflow.audio.AudioRecorder
 import com.ajmat.voiceflow.logging.VoiceFlowLog
+import com.ajmat.voiceflow.speech.GeminiConnectionIdlePolicy
 import com.ajmat.voiceflow.speech.GeminiLiveTranscriber
 import com.ajmat.voiceflow.speech.GeminiTranscriptFormatter
+import com.ajmat.voiceflow.speech.GeminiWavTranscriber
 import java.io.File
 import java.util.concurrent.Executors
 
@@ -415,33 +417,39 @@ class VoiceFlowOverlayService : Service() {
                     }
                     audioFile?.delete()
                     audioFile = null
+                    val shouldResumeAfterEmpty = resumeAfterCurrentTurn && keepOpen
                     mainHandler.post {
                         processing = false
                         if (serviceStopping) return@post
                         VoiceFlowLog.info(this, "No speech-like microphone audio detected; skipped Gemini transcription.")
                         renderState("READY")
-                        if (keepOpen && activeSession?.isConnected == true) scheduleIdleClose()
                         Toast.makeText(this, "No speech detected.", Toast.LENGTH_SHORT).show()
+                        when {
+                            shouldResumeAfterEmpty && activeSession != null -> resumeLiveSession(activeSession)
+                            keepOpen && transcriber?.isConnected != true -> warmConnection()
+                            keepOpen -> scheduleIdleClose()
+                        }
                     }
                     return@execute
                 }
 
                 val sourceFile = audioFile
                     ?: throw IllegalStateException("Local audio backup is unavailable.")
-                val rawText = if (
-                    activeRecorder.liveStreamFailed || activeSession?.isConnected != true
-                ) {
+                val liveStreamFailed = activeRecorder?.liveStreamFailed == true
+                val rawText = if (liveStreamFailed || activeSession?.isConnected != true) {
                     activeSession?.cancel()
                     if (transcriber === activeSession) transcriber = null
                     replayedFromLocalAudio = true
                     VoiceFlowLog.warn(this, "Live audio stream was interrupted; retrying from the local WAV backup.")
                     GeminiWavTranscriber.transcribe(sourceFile, outputMode)
                 } else {
+                    val liveSession = activeSession
+                        ?: throw IllegalStateException("Gemini Live session is unavailable.")
                     try {
-                        activeSession.finish(keepSessionOpen = keepOpen)
+                        liveSession.finish(keepSessionOpen = keepOpen)
                     } catch (liveError: Exception) {
-                        activeSession.cancel()
-                        if (transcriber === activeSession) transcriber = null
+                        liveSession.cancel()
+                        if (transcriber === liveSession) transcriber = null
                         replayedFromLocalAudio = true
                         VoiceFlowLog.warn(this, "Live transcript did not complete; retrying the saved audio in a fresh session.")
                         GeminiWavTranscriber.transcribe(sourceFile, outputMode)
@@ -451,7 +459,7 @@ class VoiceFlowOverlayService : Service() {
                 if (rawText.isBlank()) {
                     sourceFile.delete()
                     audioFile = null
-                    if (transcriber === activeSession && (activeSession == null || !activeSession.isConnected)) {
+                    if (transcriber === activeSession && activeSession?.isConnected != true) {
                         transcriber = null
                     }
                     mainHandler.post {
