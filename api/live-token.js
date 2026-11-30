@@ -1,5 +1,5 @@
 const MODEL = "models/gemini-3.5-transcribe-live";
-const GEMINI_TOKEN_URL = "https://generativelanguage.googleapis.com/v1beta/auth_tokens";
+const GEMINI_TOKEN_URL = "https://generativelanguage.googleapis.com/v1alpha/auth_tokens";
 const RATE_WINDOW_MS = 60_000;
 const RATE_LIMIT = 30;
 const requestsByIp = new Map();
@@ -24,19 +24,13 @@ function normalizeLanguage(value) {
 }
 
 function buildGoogleTokenPayload(_language, now = Date.now()) {
-  // Authorize resumption at token creation time. The Android Live setup still
-  // chooses its transcription/language settings; the constraint only grants
-  // the session-resumption capability to the short-lived token.
+  // Keep this identical to the last device-tested VoiceFlow token flow.
+  // Do not add liveConnectConstraints here: the production token endpoint
+  // rejected that field on the user's device.
   return {
     uses: 1,
     newSessionExpireTime: new Date(now + 60_000).toISOString(),
-    expireTime: new Date(now + 12 * 60 * 60_000).toISOString(),
-    liveConnectConstraints: {
-      model: MODEL,
-      config: {
-        sessionResumption: {},
-      },
-    },
+    expireTime: new Date(now + 15 * 60_000).toISOString(),
   };
 }
 
