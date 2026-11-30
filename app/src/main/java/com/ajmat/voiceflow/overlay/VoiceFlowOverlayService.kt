@@ -18,6 +18,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.SystemClock
 import android.provider.Settings
 import android.view.Gravity
 import android.view.MotionEvent
@@ -70,6 +71,7 @@ class VoiceFlowOverlayService : Service() {
     @Volatile private var pendingStartRequested = false
     @Volatile private var serviceStopping = false
     @Volatile private var resumeAfterCurrentTurn = false
+    @Volatile private var lastUserActivityAtMs = 0L
 
     private val idleCloseRunnable = Runnable {
         if (serviceStopping || !keepConnectionWarm()) return@Runnable
@@ -335,6 +337,7 @@ class VoiceFlowOverlayService : Service() {
     private fun beginRecordingWithSession(session: GeminiLiveTranscriber) {
         if (serviceStopping || recording || processing) return
         cancelIdleClose()
+        lastUserActivityAtMs = SystemClock.elapsedRealtime()
         if (!session.isConnected) {
             transcriber = null
             pendingStartRequested = true
@@ -393,6 +396,7 @@ class VoiceFlowOverlayService : Service() {
 
         val activeRecorder = recorder
         val activeSession = transcriber
+        lastUserActivityAtMs = SystemClock.elapsedRealtime()
         val keepOpen = keepConnectionWarm()
         val outputMode = getSharedPreferences("voiceflow", Context.MODE_PRIVATE)
             .getString("language", "auto") ?: "auto"
@@ -500,7 +504,9 @@ class VoiceFlowOverlayService : Service() {
                         }
                     }
                     mainHandler.postDelayed({
-                        if (!recording && !processing && overlayButton != null) renderState("READY")
+                        if (!recording && !processing && !connectionConnecting && overlayButton != null) {
+                            renderState("READY")
+                        }
                     }, 900)
 
                     when {
@@ -576,7 +582,10 @@ class VoiceFlowOverlayService : Service() {
     private fun scheduleIdleClose() {
         cancelIdleClose()
         if (keepConnectionWarm() && transcriber?.isConnected == true) {
-            mainHandler.postDelayed(idleCloseRunnable, GeminiConnectionIdlePolicy.IDLE_TIMEOUT_MS)
+            if (lastUserActivityAtMs == 0L) lastUserActivityAtMs = SystemClock.elapsedRealtime()
+            val idleForMs = (SystemClock.elapsedRealtime() - lastUserActivityAtMs).coerceAtLeast(0L)
+            val remainingMs = (GeminiConnectionIdlePolicy.IDLE_TIMEOUT_MS - idleForMs).coerceAtLeast(1L)
+            mainHandler.postDelayed(idleCloseRunnable, remainingMs)
         }
     }
 
@@ -637,6 +646,7 @@ class VoiceFlowOverlayService : Service() {
         connectionConnecting = false
         pendingStartRequested = false
         resumeAfterCurrentTurn = false
+        lastUserActivityAtMs = 0L
     }
 
     private fun keepConnectionWarm(): Boolean =
