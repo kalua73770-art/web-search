@@ -15,8 +15,8 @@ android {
         applicationId = "com.ajmat.voiceflow"
         minSdk = 26
         targetSdk = 35
-        versionCode = 22
-        versionName = "1.5.11"
+        versionCode = 23
+        versionName = "1.5.12"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 

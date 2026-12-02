@@ -52,6 +52,14 @@ class VoiceFlowServiceStartPolicyTest {
     }
 
     @Test
+    fun floatingMicIsVisibleOnlyWhenVoiceFlowIsEnabledAndKeyboardIsVisible() {
+        assertTrue(VoiceFlowOverlayVisibilityPolicy.shouldShow(true, true))
+        assertFalse(VoiceFlowOverlayVisibilityPolicy.shouldShow(true, false))
+        assertFalse(VoiceFlowOverlayVisibilityPolicy.shouldShow(false, true))
+        assertFalse(VoiceFlowOverlayVisibilityPolicy.shouldShow(false, false))
+    }
+
+    @Test
     fun onlyANewUserRequestedProcessStopClearsPersistedEnabledState() {
         assertTrue(
             VoiceFlowServiceStartPolicy.shouldClearOverlayEnabledAfterExit(

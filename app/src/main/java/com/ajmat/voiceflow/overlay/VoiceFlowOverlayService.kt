@@ -49,9 +49,15 @@ class VoiceFlowOverlayService : Service() {
             service.mainHandler.post {
                 val enabled = service.getSharedPreferences("voiceflow", Context.MODE_PRIVATE)
                     .getBoolean("overlay_enabled", false)
-                if (!enabled) return@post
-                if (visible) service.showOverlay()
-                else if (!service.recording && !service.processing) service.hideOverlay()
+                val shouldShow = VoiceFlowOverlayVisibilityPolicy.shouldShow(
+                    voiceFlowEnabled = enabled,
+                    keyboardVisible = visible
+                )
+                if (shouldShow) {
+                    service.showOverlay()
+                } else {
+                    service.hideOverlay()
+                }
             }
         }
     }
@@ -146,7 +152,9 @@ class VoiceFlowOverlayService : Service() {
         }
 
         serviceStopping = false
-        showOverlay()
+        // Keep the service and Gemini connection alive, but attach the floating
+        // mic only after Accessibility confirms that the software keyboard is visible.
+        VoiceFlowLog.info(this, "VoiceFlow is ON; waiting for keyboard visibility before showing the floating mic.")
         VoiceFlowAccessibilityService.instance?.refreshKeyboardState()
 
         if (intent?.action == ACTION_RECONNECT) {
